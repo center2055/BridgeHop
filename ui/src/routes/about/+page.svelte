@@ -146,10 +146,8 @@
       <button class="link-btn wide" onclick={() => open('https://github.com/center2055/OnionHop-Bridges-Collector')}>
         <BrandIcon name="github" /> OnionHop Bridges Collector
       </button>
-      <p class="muted small">{t('about.collectorDerived')}</p>
-      <button class="link-btn wide" onclick={() => open('https://github.com/Delta-Kronecker/Tor-Bridges-Collector')}>
-        <BrandIcon name="github" /> Delta-Kronecker/Tor-Bridges-Collector
-      </button>
+      <!-- Credit without a link: GitHub removed the account. -->
+      <p class="muted small">{t('about.collectorDerived')} Delta-Kronecker/Tor-Bridges-Collector</p>
       <p class="muted small">{t('about.regionLists')}</p>
       <button class="link-btn wide" onclick={() => open('https://github.com/igareck/vpn-configs-for-russia')}>
         <BrandIcon name="github" /> igareck/vpn-configs-for-russia
