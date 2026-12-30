@@ -381,3 +381,22 @@ the Windows target.
   code; remaining expect/unwrap are documented-infallible.
   Security grep: no hardcoded secrets, no secret argv, loopback-only
   binding enforced.
+
+## Termux field-test fixes (2026-12-31)
+- Phone evidence: doctor ok gh/git/openssl/keytool/apksigner/aapt/jq/
+  curl/unzip/zip/tar/sha256sum/cmp/base64/zipalign; readelf MISSING
+  despite binutils 2.47; tor/lyrebird absent; gh unauthenticated;
+  earlier git broken by libcrypto.so.4 linkage.
+- Fixes: llvm-readelf fallback everywhere readelf used (doctor,
+  16 KB alignment; bootstrap installs `llvm`, BRIDGEHOP_READELF
+  override); doctor exact pkg fix per tool incl.
+  `pkg install -y tor lyrebird`; --test-bridges bootstrap installs
+  tor+lyrebird individually, obfs4proxy fallback candidate (obfs4
+  only, else UNSUPPORTED); device-login step guidance
+  (github.com/login/device, recommended credential-helper, never
+  paste token) + Ctrl-C exit 130 resume hint; broken-linkage
+  preflight (git/openssl/gh) with automatic repair
+  (pkg update/upgrade, reinstall openssl git, termux-change-repo).
+- Gates: bash -n clean, Termux suite 132/132 (29 new field
+  assertions). ShellCheck NOT RUN (binary absent). No Rust touched.
+  Completed phone bridge test/publish still HARDWARE-PENDING.

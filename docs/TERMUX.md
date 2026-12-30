@@ -7,17 +7,20 @@ up, builds in CI, watches the run, downloads, verifies, and reports
 (`--test-bridges`). Bash only; no Python. The state engine is bash because no
 Rust CLI cross-compile for Termux is provided yet.
 
-> **Status: HARDWARE-PENDING.** This script has **not** been run on a phone,
-> in Termux, or against the live GitHub repository. It is verified by the
-> hermetic test suite in `scripts/termux/test_bridgehop_termux.sh` (fake `gh`
-> executing real `jq`, stub `apksigner`/`aapt`/`curl`/`tor`/`lyrebird`, a
-> real PKCS12 keystore via openssl, real `jq`/`openssl`/`zip`/`tar`):
-> **103 passed, 0 failed** in a Linux container on 2026-12-30.
-> Termux package names below are taken from the spec and are **UNVERIFIED**
-> on a current Termux install. `bash -n` is clean. **Shellcheck: NOT RUN**
-> (not installed in the container); the script is written in shellcheck-clean
-> style (everything quoted, `set -euo pipefail`, deliberate word-splitting
-> annotated), but that claim is UNVERIFIED until shellcheck runs in CI.
+> **Status: HARDWARE-PENDING (partial field evidence).** First phone run
+> 2026-12-31 (owner's Termux): bootstrap ran, device login was started and
+> interrupted, and `--doctor` reported gh/git/openssl/keytool/apksigner/
+> aapt/jq/curl/unzip/zip/tar/sha256sum/cmp/base64/zipalign present,
+> **readelf MISSING despite binutils 2.47**, tor/lyrebird absent, gh not
+> authenticated. Earlier, git was broken by `libcrypto.so.4` linkage until
+> `pkg upgrade`/reinstall. Fixes for all four findings are in the script
+> (llvm-readelf fallback, exact `pkg install -y tor lyrebird` guidance +
+> bootstrap install, device-login steps with clean Ctrl-C resume, broken-
+> linkage preflight with automatic repair). A completed phone bridge test
+> and publish remain HARDWARE-PENDING. Hermetic suite
+> `scripts/termux/test_bridgehop_termux.sh`: **132 passed, 0 failed**
+> (2026-12-31, incl. field-finding regressions). `bash -n` clean.
+> **Shellcheck: NOT RUN** this milestone (binary absent).
 
 ## One command
 
@@ -77,22 +80,42 @@ Exit codes: **0** ok · **2** usage · **3** missing tool/login ·
 Environment: `GH_TOKEN`, `BACKUP_PASS` (secrets — environment, hidden prompt,
 or stdin only, **never argv, never logs**), `BH_LANG=fa|en`,
 `BRIDGEHOP_HOME`, `BRIDGEHOP_REPO`, `BRIDGEHOP_VERSION`,
+`BRIDGEHOP_READELF` (readelf/llvm-readelf override; default accepts either),
 `BRIDGEHOP_SKIP_BOOTSTRAP=1` (CI/dev: skip Termux package bootstrap; also
 implied off-Termux for `--doctor`/`--dry-run`/`--self-test`/`--status`/
 `--verify`, which never install anything).
 
 ## Bootstrap
 
-On Termux, missing packages are installed non-interactively
-(`pkg update -y`, one mirror retry, then a pointer to `termux-change-repo`,
-which is interactive): `gh git openssl-tool apksigner aapt jq curl unzip zip
-tar coreutils diffutils binutils`, `openjdk-21` (falls back to `openjdk-17`),
-plus `tor lyrebird` for bridge tests and optional `termux-api`
-(wake lock during the run, notification on publish, one-time storage popup).
-**All package names UNVERIFIED on current Termux (HARDWARE-PENDING)** —
-in particular whether `apksigner`/`aapt`/`lyrebird` exist under those names
-and which transports the Termux `lyrebird` build offers (the script reads
-`CMETHOD` at runtime rather than assuming).
+First a **broken-linkage preflight**: present-but-unrunnable git/openssl/gh
+(field: `CANNOT LINK EXECUTABLE "git": library "libcrypto.so.4" not found`
+after a partial `pkg upgrade`) triggers the exact repair —
+`pkg update -y`, `pkg upgrade -y`,
+`pkg install --reinstall -y openssl git` — automatically, then re-checks;
+if still broken it stops naming `termux-change-repo` instead of failing
+obscurely downstream. `--doctor` reports the same as `BROKEN …` with the
+repair commands (it changes nothing).
+
+Missing packages are then installed non-interactively (`pkg update -y`,
+one mirror retry, then a pointer to `termux-change-repo`, which is
+interactive): `gh git openssl-tool apksigner aapt jq curl unzip zip tar
+coreutils diffutils`, `openjdk-21` (falls back to `openjdk-17`), and
+`llvm` when neither `readelf` nor `llvm-readelf` exists (**Termux binutils
+ships no readelf** — field-verified; `llvm-readelf` is accepted everywhere
+readelf was used, including the 16 KB alignment check). For bridge tests,
+`tor` and `lyrebird` are installed individually so one failure cannot
+block the other; if the `lyrebird` package is unavailable the fallback
+candidate `obfs4proxy` is tried (obfs4 only, other PTs `UNSUPPORTED`,
+never "dead"). Optional `termux-api` (wake lock, notification, storage
+popup). `--doctor` prints the exact fix per missing tool, e.g.
+`pkg install -y llvm`, `pkg install -y tor lyrebird`. Which transports the
+Termux `lyrebird` build offers is read from `CMETHOD` at runtime.
+
+Device login prints step-by-step guidance first (open
+<https://github.com/login/device>, enter the one-time code, choose the
+recommended credential-helper option, never paste a token into the
+terminal); Ctrl-C during login exits 130 with a resume hint — re-running
+the same command resumes.
 
 ## Signing key and secrets
 
@@ -156,7 +179,7 @@ live job/step names while watching.
   wrong package (expected `org.bridgehop.app`), non-increasing
   `versionCode`, and missing `arm64-v8a`/`armeabi-v7a` native libs also fail.
   16 KB alignment is checked with `zipalign -c -P 16`, else ELF `LOAD`
-  alignment via `readelf`, else reported **UNVERIFIED** (blocks `--publish`
+  alignment via `readelf`/`llvm-readelf`, else reported **UNVERIFIED** (blocks `--publish`
   unless `--force`). `SHA256SUMS` must list and match the APK, and
   `gh attestation verify` must bind it to the recorded commit
   (`--source-digest`) and the release workflow (`--signer-workflow`);
@@ -213,16 +236,17 @@ controls stripped, Persian/Arabic digits → ASCII, fullwidth `：`/`＝`,
 `meek_azure` → `meek_lite`) and strictly validated; invalid lines are
 `INVALID_CONFIG`, never silently repaired into a different bridge.
 
-Transports are detected from `lyrebird`'s `CMETHOD` lines at runtime
-(`TOR_PT_*` managed-transport environment); a transport lyrebird does not
-offer is `UNSUPPORTED`, **not** dead. Clock skew, direct-network reachability,
+Transports are detected from `lyrebird` CMETHOD lines at runtime
+(`TOR_PT_*` managed-transport environment), or the `obfs4proxy` fallback
+(obfs4 only) when lyrebird is absent; a transport not offered is
+`UNSUPPORTED`, **not** dead. Clock skew, direct-network reachability,
 and VPN/tunnel interfaces are checked first and warned about (VPN results are
 not representative of the raw ISP path).
 
 Per bridge: one isolated `tor` with its own owner-only `DataDirectory`
 (`mktemp -d`, 700), `SocksPort`/`ControlPort` on `127.0.0.1:auto`,
 `ControlPortWriteToFile`, cookie authentication, `UseBridges`, a single
-`Bridge` line, `ClientTransportPlugin … exec <lyrebird>` with an **unquoted,
+`Bridge` line, `ClientTransportPlugin … exec <lyrebird|obfs4proxy>` with an **unquoted,
 space-free** path, `SafeLogging`, `AvoidDiskWrites`. S3 = bootstrap 100%
 (control port / log). S4 = real data via `curl --socks5-hostname` (socks5h,
 system proxies bypassed) to `check.torproject.org/api/ip` (`IsTor: true`)
@@ -242,7 +266,7 @@ Termux exists; verdict names follow SPEC §7.
 ## Tests
 
 ```sh
-bash scripts/termux/test_bridgehop_termux.sh   # 103 assertions, hermetic
+bash scripts/termux/test_bridgehop_termux.sh   # 132 assertions, hermetic
 bash -n scripts/termux/bridgehop-termux.sh     # syntax
 # shellcheck: NOT RUN (not installed in the dev container)
 ```
@@ -257,11 +281,14 @@ stdin with no secret in argv/stdout/stderr/logs, interrupted-upload resume,
 rotate refusal without `--i-understand-key-change`, published-signer and
 failed-check refusals, transient rerun, fix-request + `--open-issue`,
 attestation failure blocking publish, bridge normalization/UNSUPPORTED/
-INVALID_CONFIG/redacted report/`--recheck` STABLE, and exit codes for
+INVALID_CONFIG/redacted report/`--recheck` STABLE, field findings
+(llvm-readelf fallback + alignment, exact tor/lyrebird pkg guidance,
+broken-git doctor + bootstrap auto-repair + bridge-package install,
+obfs4proxy fallback, login guidance + Ctrl-C exit 130), and exit codes for
 `--doctor`/`--dry-run`/`--self-test`/`--status`/`--verify`/`--help`.
 
-Not covered (HARDWARE-PENDING / UNVERIFIED): anything on a real phone or
-Termux install, real `gh` against GitHub, real `keytool` RSA-4096 generation
+Not covered (HARDWARE-PENDING / UNVERIFIED): a completed phone bridge
+test/publish, real `gh` device login completion against GitHub, real `keytool` RSA-4096 generation
 (the stub produces a real PKCS12 via openssl at 2048-bit for speed), real
 `apksigner`/`aapt` output parsing beyond the documented formats, real
 `tor`/`lyrebird` bootstrap, and shellcheck.

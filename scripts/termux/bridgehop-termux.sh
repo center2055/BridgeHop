@@ -79,6 +79,63 @@ redact() {
 register_secret() { [ -n "${1:-}" ] && REDACT_VALUES+=("$1"); return 0; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+# Field finding 2026-12-31: Termux binutils 2.47 ships no readelf, so
+# llvm-readelf (pkg: llvm) is an accepted fallback everywhere. An explicit
+# BRIDGEHOP_READELF override is authoritative (broken-readelf workaround).
+readelf_cmd() {
+  if [ -n "${BRIDGEHOP_READELF:-}" ]; then
+    have "$BRIDGEHOP_READELF" && { printf '%s' "$BRIDGEHOP_READELF"; return 0; }
+    return 1
+  fi
+  if have readelf; then printf 'readelf'
+  elif have llvm-readelf; then printf 'llvm-readelf'
+  else return 1; fi
+}
+pkg_for_cmd() { # command -> exact Termux package that provides it
+  case "$1" in
+    openssl) printf 'openssl-tool' ;;
+    keytool) printf 'openjdk-21' ;;
+    sha256sum|base64) printf 'coreutils' ;;
+    cmp) printf 'diffutils' ;;
+    readelf|llvm-readelf) printf 'llvm' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+# Broken shared-library linkage (field: git died with
+# 'CANNOT LINK EXECUTABLE "git": library "libcrypto.so.4" not found' after a
+# partial pkg upgrade). A present-but-unrunnable tool is not "installed".
+broken_linkage() { # echoes space-separated broken tools among git/openssl/gh
+  local c out=""
+  for c in git openssl gh; do
+    have "$c" || continue
+    # openssl takes 'version', not '--version'.
+    if [ "$c" = openssl ]; then
+      openssl version >/dev/null 2>&1 || out="$out $c"
+    else
+      "$c" --version >/dev/null 2>&1 || out="$out $c"
+    fi
+  done
+  printf '%s' "${out# }"
+}
+print_linkage_repair() { # print_linkage_repair [prefix]
+  local p="${1:-bootstrap}"
+  msg "$p: repair (exact commands):"
+  msg "$p:   pkg update -y"
+  msg "$p:   pkg upgrade -y"
+  msg "$p:   pkg install --reinstall -y openssl git"
+  msg "$p: if that still fails, switch mirror and repeat:"
+  msg "$p:   termux-change-repo"
+}
+print_login_guidance() {
+  msg "login: GitHub device login — do this:"
+  msg "login:   1. gh shows a one-time code (and may open a browser)."
+  msg "login:   2. Open https://github.com/login/device in your browser."
+  msg "login:   3. Enter the code, sign in, and authorize GitHub CLI."
+  msg "login:   4. If asked about the expiring token / credential helper,"
+  msg "login:      choose the recommended option (press Enter)."
+  msg "login:   5. Come back here and wait — do NOT paste any token here."
+  msg "login: interrupted (Ctrl-C)? Re-run the same command; it resumes."
+}
 is_termux() {
   case "${PREFIX:-}" in *com.termux*) return 0 ;; esac
   [ -d /data/data/com.termux ] && return 0
@@ -204,6 +261,7 @@ Flags:
 
 Environment: GH_TOKEN, BACKUP_PASS (secrets; env/hidden prompt/stdin only),
   BH_LANG=fa|en, BRIDGEHOP_HOME, BRIDGEHOP_REPO, BRIDGEHOP_VERSION,
+  BRIDGEHOP_READELF (readelf/llvm-readelf override; default: either),
   BRIDGEHOP_SKIP_BOOTSTRAP=1 (CI/dev: skip Termux package bootstrap).
 Exit codes: 0 ok, 2 usage, 3 missing tool/login, 4 signing/key refusal,
   5 build/CI failure, 6 verification failure, 7 published-release refusal.
@@ -253,8 +311,65 @@ parse_args() {
 }
 
 # ---------------------------------------------------------------- bootstrap
-# package -> command it provides. Names are the Termux package names from the
-# spec; they are UNVERIFIED on a current Termux install (HARDWARE-PENDING).
+# package -> command it provides. Field-verified 2026-12-31 on the owner's
+# phone: gh/git/openssl/keytool/apksigner/aapt/jq/curl/unzip/zip/tar/
+# sha256sum/cmp/base64/zipalign present; binutils 2.47 provides NO readelf
+# (use llvm -> llvm-readelf); tor/lyrebird absent until installed here.
+PKG_UPDATED=0
+pkg_update_once() {
+  [ "$PKG_UPDATED" = 1 ] && return 0
+  # One mirror retry (termux-change-repo is an interactive picker, so
+  # unattended we retry pkg update once and say so).
+  if ! pkg update -y; then
+    warn "pkg update failed (mirror?); retrying once — if this persists run: termux-change-repo"
+    pkg update -y || die "$EX_TOOL" "pkg update failed twice; switch mirror with termux-change-repo and re-run"
+  fi
+  PKG_UPDATED=1
+}
+# Detect present-but-unrunnable git/openssl/gh (broken libcrypto linkage)
+# and repair automatically; never fail obscurely downstream.
+bootstrap_preflight_linkage() {
+  local broken; broken="$(broken_linkage)"
+  [ -n "$broken" ] || return 0
+  warn "broken tool linkage detected:$broken (present but cannot run — e.g. libcrypto.so.4 not found after a partial pkg upgrade)"
+  print_linkage_repair "bootstrap"
+  msg "bootstrap: attempting automatic repair…"
+  pkg update -y && pkg upgrade -y \
+    && pkg install --reinstall -y openssl git \
+    || warn "automatic linkage repair did not complete"
+  PKG_UPDATED=1
+  broken="$(broken_linkage)"
+  if [ -n "$broken" ]; then
+    print_linkage_repair "bootstrap"
+    die "$EX_TOOL" "tool(s) still broken:$broken — run the repair commands above (termux-change-repo if the mirror is stale), then re-run this script"
+  fi
+  msg "bootstrap: linkage repaired (git/openssl run again)"
+}
+# Bridge-test packages, installed individually so one failure cannot block
+# the other. lyrebird name is field-UNVERIFIED; obfs4proxy is the fallback
+# candidate (obfs4 only). Failure = UNSUPPORTED transports, never "dead".
+install_bridge_packages() {
+  if ! have tor; then
+    pkg_update_once
+    msg "bootstrap: installing tor (bridge tests)…"
+    pkg install -y tor \
+      || warn "tor install failed; bridge tests will report UNSUPPORTED. Fix: pkg install -y tor"
+  fi
+  if ! have lyrebird && ! have obfs4proxy; then
+    pkg_update_once
+    msg "bootstrap: installing lyrebird (pluggable transports)…"
+    if ! pkg install -y lyrebird; then
+      warn "lyrebird package install failed; trying fallback candidate obfs4proxy (obfs4 only)"
+      pkg install -y obfs4proxy \
+        || warn "no pluggable-transport package installed; PT bridges will report UNSUPPORTED (not dead). Fix: pkg install -y lyrebird"
+    fi
+  fi
+  have tor && msg "bootstrap: tor present"
+  if have lyrebird; then msg "bootstrap: lyrebird present"
+  elif have obfs4proxy; then msg "bootstrap: obfs4proxy present (fallback; obfs4 only, other PTs UNSUPPORTED)"
+  else warn "bootstrap: no PT binary; PT bridges UNSUPPORTED. Fix: pkg install -y tor lyrebird"; fi
+  return 0
+}
 bootstrap() { # bootstrap [need-bridges]
   if [ "${BRIDGEHOP_SKIP_BOOTSTRAP:-0}" = 1 ]; then
     msg "bootstrap: skipped (BRIDGEHOP_SKIP_BOOTSTRAP=1)"; return 0
@@ -264,51 +379,52 @@ bootstrap() { # bootstrap [need-bridges]
     return 0
   fi
   have pkg || die "$EX_TOOL" "Termux 'pkg' not found; cannot bootstrap"
+  bootstrap_preflight_linkage
   if have termux-wake-lock; then termux-wake-lock >/dev/null 2>&1 && WAKE_LOCKED=1 || true; fi
   if have termux-setup-storage && [ ! -d "$HOME/storage" ] && is_tty; then
     msg "bootstrap: requesting storage permission (one-time Android popup)…"
     termux-setup-storage || warn "storage setup declined; backups stay in Termux home"
   fi
   local pkgs="" p
-  # core: pkg:command pairs
+  # core: pkg:command pairs (no binutils: it ships no readelf on Termux)
   local pairs="gh:gh git:git openssl-tool:openssl apksigner:apksigner aapt:aapt
                jq:jq curl:curl unzip:unzip zip:zip tar:tar coreutils:sha256sum
-               diffutils:cmp binutils:readelf"
+               diffutils:cmp"
   for p in $pairs; do have "${p#*:}" || pkgs="$pkgs ${p%%:*}"; done
   if ! have keytool; then
     # openjdk-21 preferred, 17 accepted (workflow uses 17; either signs fine)
     pkgs="$pkgs openjdk-21"
   fi
-  if [ "${1:-}" = "need-bridges" ]; then
-    have tor || pkgs="$pkgs tor"
-    have lyrebird || pkgs="$pkgs lyrebird"
+  # 16 KB alignment ELF check: readelf or llvm-readelf, else pkg llvm.
+  readelf_cmd >/dev/null || pkgs="$pkgs llvm"
+  if [ -n "$pkgs" ]; then
+    msg "bootstrap: installing:$pkgs"
+    pkg_update_once
+    # shellcheck disable=SC2086 # $pkgs is a deliberate word list of pkg names
+    if ! pkg install -y $pkgs; then
+      case "$pkgs" in *openjdk-21*)
+        warn "install failed; retrying with openjdk-17 instead of openjdk-21"
+        # shellcheck disable=SC2086
+        pkg install -y ${pkgs/openjdk-21/openjdk-17} \
+          || die "$EX_TOOL" "pkg install failed; see output above" ;;
+        *) die "$EX_TOOL" "pkg install failed; see output above" ;;
+      esac
+    fi
+  else
+    msg "bootstrap: all core packages already present"
   fi
-  if [ -z "$pkgs" ]; then msg "bootstrap: all packages already present"; return 0; fi
-  msg "bootstrap: installing:$pkgs"
-  # Non-interactive install; one mirror retry (termux-change-repo is a
-  # interactive picker, so unattended we retry pkg update once and say so).
-  if ! pkg update -y; then
-    warn "pkg update failed (mirror?); retrying once — if this persists run: termux-change-repo"
-    pkg update -y || die "$EX_TOOL" "pkg update failed twice; switch mirror with termux-change-repo and re-run"
-  fi
-  # shellcheck disable=SC2086 # $pkgs is a deliberate word list of pkg names
-  if ! pkg install -y $pkgs; then
-    case "$pkgs" in *openjdk-21*)
-      warn "install failed; retrying with openjdk-17 instead of openjdk-21"
-      # shellcheck disable=SC2086
-      pkg install -y ${pkgs/openjdk-21/openjdk-17} \
-        || die "$EX_TOOL" "pkg install failed; see output above" ;;
-      *) die "$EX_TOOL" "pkg install failed; see output above" ;;
-    esac
-  fi
+  if [ "${1:-}" = "need-bridges" ]; then install_bridge_packages; fi
   have termux-notification || pkg install -y termux-api >/dev/null 2>&1 || true
   msg "bootstrap: done"
 }
 
-require_tools() { # require_tools cmd… — exit 3 naming the first missing set
-  local missing="" c
-  for c in "$@"; do have "$c" || missing="$missing $c"; done
-  [ -z "$missing" ] || die "$EX_TOOL" "missing required tool(s):$missing (run on Termux, or install them)"
+require_tools() { # require_tools cmd… — exit 3 naming the missing set + fix
+  local missing="" pkgs="" c
+  for c in "$@"; do
+    have "$c" || { missing="$missing $c"; pkgs="$pkgs $(pkg_for_cmd "$c")"; }
+  done
+  [ -z "$missing" ] \
+    || die "$EX_TOOL" "missing required tool(s):$missing — fix on Termux: pkg install -y$pkgs"
 }
 
 # ------------------------------------------------------------------- github
@@ -338,10 +454,17 @@ gh_login() {
   fi
   if is_tty; then
     msg "login: starting GitHub device login (one-time human step)…"
-    gh auth login --hostname github.com --git-protocol https --web \
-      || die "$EX_TOOL" "gh auth login failed"
+    print_login_guidance
+    # Clean Ctrl-C: explain resume instead of dying mid-prompt obscurely.
+    trap 'msg "login: interrupted (Ctrl-C). Nothing was changed; re-run the same command to resume login."; exit 130' INT
+    local rc=0
+    gh auth login --hostname github.com --git-protocol https --web || rc=$?
+    trap - INT
+    [ "$rc" = 0 ] || die "$EX_TOOL" "gh auth login failed or was interrupted (exit $rc); re-run the same command to resume — see https://github.com/login/device"
+    msg "login: authenticated"
   else
-    die "$EX_TOOL" "not logged in and no GH_TOKEN; run 'gh auth login' once or set GH_TOKEN"
+    print_login_guidance
+    die "$EX_TOOL" "not logged in and no GH_TOKEN; run this script in a terminal once for device login, or set GH_TOKEN"
   fi
 }
 gh_json() { # gh_json <jq-filter> <gh args…> — real jq via gh --jq (V5)
@@ -821,7 +944,7 @@ verify_fail() { err "VERIFY FAIL: $*"; return 1; }
 # V1: signer must equal phone key AND ANDROID_CERT_SHA256 — any disagreement
 # fails (never warn-only). V6: exactly one signer.
 verify_apk() {
-  local file="$1" require_id="${2:-0}" min_vcode="${3:-}"
+  local file="$1" require_id="${2:-0}" min_vcode="${3:-}" re=""
   VERIFY_SIGNER="" VERIFY_VCODE="" VERIFY_ALIGNMENT="UNVERIFIED"
   [ -f "$file" ] || { verify_fail "APK not found: $file"; return 1; }
   require_tools apksigner aapt unzip
@@ -896,14 +1019,14 @@ verify_apk() {
     else
       verify_fail "16 KB alignment check failed (zipalign -c -P 16)"; return 1
     fi
-  elif have readelf; then
+  elif re="$(readelf_cmd)"; then
     local tmp lib align bad=0 seen=0
     tmp="$(mktemp -d)"
     unzip -o -q "$file" 'lib/*/*.so' -d "$tmp" 2>/dev/null || true
     while IFS= read -r lib; do
       [ -n "$lib" ] || continue
       local aligns=""
-      aligns="$(readelf -lW "$lib" 2>/dev/null | awk '$1=="LOAD"{print $NF}')" || true
+      aligns="$("$re" -lW "$lib" 2>/dev/null | awk '$1=="LOAD"{print $NF}')" || true
       [ -n "$aligns" ] || continue
       seen=1
       for align in $aligns; do
@@ -914,14 +1037,14 @@ $(find "$tmp" -name '*.so' 2>/dev/null)
 EOF_LIBS
     rm -rf "$tmp"
     if [ "$seen" = 1 ] && [ "$bad" = 0 ]; then
-      VERIFY_ALIGNMENT="VERIFIED (ELF LOAD alignment >= 16 KB)"
+      VERIFY_ALIGNMENT="VERIFIED (ELF LOAD alignment >= 16 KB via $re)"
     elif [ "$seen" = 1 ]; then
       verify_fail "ELF LOAD alignment below 16 KB"; return 1
     else
-      warn "16 KB alignment UNVERIFIED (no zipalign; readelf could not parse native libs)"
+      warn "16 KB alignment UNVERIFIED (no zipalign; $re could not parse native libs)"
     fi
   else
-    warn "16 KB alignment UNVERIFIED (neither zipalign nor readelf available)"
+    warn "16 KB alignment UNVERIFIED (neither zipalign nor readelf/llvm-readelf available; fix: pkg install -y llvm)"
   fi
   msg "verify: OK package=$pkg versionName=$vname versionCode=$VERIFY_VCODE signer=${VERIFY_SIGNER:0:16}… alignment=$VERIFY_ALIGNMENT"
   return 0
@@ -1342,9 +1465,21 @@ parse_bridge_line() {
   done
   return 0
 }
+pt_binary() { # pluggable-transport binary name, or empty
+  if have lyrebird; then printf 'lyrebird'
+  elif have obfs4proxy; then printf 'obfs4proxy'; fi
+}
 detect_cmethods() {
   SUPPORTED_TRANSPORTS=" vanilla "
-  have lyrebird || { warn "lyrebird not found; pluggable transports will be UNSUPPORTED (not dead)"; return 0; }
+  if ! have lyrebird; then
+    if have obfs4proxy; then
+      SUPPORTED_TRANSPORTS=" vanilla obfs4 "
+      msg "transports: obfs4proxy fallback offers:$SUPPORTED_TRANSPORTS (lyrebird absent; other PTs UNSUPPORTED — fix: pkg install -y lyrebird)"
+    else
+      warn "lyrebird/obfs4proxy not found; pluggable transports will be UNSUPPORTED (not dead). Fix: pkg install -y tor lyrebird"
+    fi
+    return 0
+  fi
   local tmp out t
   tmp="$(mktemp -d)"; chmod 700 "$tmp"
   out="$(TOR_PT_MANAGED_TRANSPORT_VER=1 TOR_PT_STATE_LOCATION="$tmp" \
@@ -1357,12 +1492,12 @@ detect_cmethods() {
   done
   msg "transports: lyrebird CMETHOD offers:$SUPPORTED_TRANSPORTS"
 }
-lyrebird_spacefree_path() {
-  local p; p="$(command -v lyrebird)"
+pt_spacefree_path() {
+  local bin p; bin="$(pt_binary)"; p="$(command -v "$bin")"
   case "$p" in *' '*)
     ensure_dirs; mkdir -p "$BH_HOME/bin"
-    cp "$p" "$BH_HOME/bin/lyrebird"; chmod 700 "$BH_HOME/bin/lyrebird"
-    printf '%s' "$BH_HOME/bin/lyrebird" ;;
+    cp "$p" "$BH_HOME/bin/$bin"; chmod 700 "$BH_HOME/bin/$bin"
+    printf '%s' "$BH_HOME/bin/$bin" ;;
     *) printf '%s' "$p" ;;
   esac
 }
@@ -1386,7 +1521,7 @@ test_one_bridge() { # test_one_bridge LINE
   if ! parse_bridge_line "$line"; then R_VERDICT="INVALID_CONFIG"; return 0; fi
   case "$SUPPORTED_TRANSPORTS" in *" $B_TRANSPORT "*) : ;;
     *) R_VERDICT="UNSUPPORTED"; R_STAGE="S0"; return 0 ;; esac
-  have tor || { R_VERDICT="UNSUPPORTED"; warn "tor binary missing"; return 0; }
+  have tor || { R_VERDICT="UNSUPPORTED"; warn "tor binary missing (UNSUPPORTED, not dead). Fix: pkg install -y tor lyrebird"; return 0; }
   local dir; dir="$(mktemp -d)"; chmod 700 "$dir"
   {
     printf 'DataDirectory %s/data\n' "$dir"
@@ -1397,9 +1532,9 @@ test_one_bridge() { # test_one_bridge LINE
     printf 'Log notice file %s/tor.log\n' "$dir"
     if [ "$B_TRANSPORT" != "vanilla" ]; then
       # Unquoted exec path (T4: a quoted ClientTransportPlugin path starts
-      # nothing); path is guaranteed space-free by lyrebird_spacefree_path.
+      # nothing); path is guaranteed space-free by pt_spacefree_path.
       printf 'ClientTransportPlugin %s exec %s\n' \
-        "$B_TRANSPORT" "$(lyrebird_spacefree_path)"
+        "$B_TRANSPORT" "$(pt_spacefree_path)"
     fi
     printf 'Bridge %s\n' "$line"
   } >"$dir/torrc"
@@ -1572,19 +1707,47 @@ gather_bridge_lines() { # echoes path to a deduped candidate file
 
 # -------------------------------------------------------------------- modes
 mode_doctor() {
-  local missing=0 c
+  local missing=0 c re=""
   msg "doctor: Termux detected: $(is_termux && echo yes || echo no)"
   for c in gh git openssl keytool apksigner aapt jq curl unzip zip tar \
-           sha256sum cmp readelf base64; do
-    if have "$c"; then msg "doctor: ok      $c"; else msg "doctor: MISSING $c"; missing=1; fi
+           sha256sum cmp base64; do
+    if have "$c"; then msg "doctor: ok      $c"
+    else
+      msg "doctor: MISSING $c"
+      msg "doctor:   fix: pkg install -y $(pkg_for_cmd "$c")"
+      missing=1
+    fi
   done
+  # readelf OR llvm-readelf (Termux binutils ships no readelf — field).
+  if re="$(readelf_cmd)"; then
+    msg "doctor: ok      $re (readelf for 16 KB alignment)"
+  else
+    msg "doctor: MISSING readelf/llvm-readelf"
+    msg "doctor:   fix: pkg install -y llvm"
+    missing=1
+  fi
+  # Present-but-unrunnable tools (broken libcrypto linkage — field).
+  local broken; broken="$(broken_linkage)"
+  if [ -n "$broken" ]; then
+    msg "doctor: BROKEN $broken (present but cannot run; broken library linkage)"
+    print_linkage_repair "doctor"
+    missing=1
+  fi
   for c in tor lyrebird age zipalign termux-api; do
     if have "$c"; then msg "doctor: ok      $c (optional)"
     else msg "doctor: absent  $c (optional; related checks report UNVERIFIED/UNSUPPORTED)"; fi
   done
+  if ! have tor || { ! have lyrebird && ! have obfs4proxy; }; then
+    msg "doctor:   bridge tests need tor + a PT binary; fix: pkg install -y tor lyrebird"
+    msg "doctor:   (or just run --test-bridges; bootstrap installs them)"
+  fi
   if have gh; then
     if gh auth status >/dev/null 2>&1; then msg "doctor: gh authenticated"
-    else msg "doctor: gh NOT authenticated (device login or GH_TOKEN needed)"; missing=1; fi
+    else
+      msg "doctor: gh NOT authenticated (device login or GH_TOKEN needed)"
+      print_login_guidance
+      missing=1
+    fi
   fi
   resolve_repo; msg "doctor: repo $REPO"
   msg "doctor: state step=$(state_get step) version=$(state_get version) run=$(state_get run_id)"

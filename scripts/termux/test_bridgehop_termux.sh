@@ -69,8 +69,14 @@ arg_after() { local flag="$1"; shift; while [ $# -gt 0 ]; do
   [ "$1" = "$flag" ] && { printf '%s' "$2"; return; }; shift; done; }
 cmd="${ARGS[0]:-} ${ARGS[1]:-}"
 case "$cmd" in
+  "--version "*) echo "gh version 2.0.0 (fake)"; exit 0 ;;
   "auth status")
     [ -f "$F/auth_fail" ] && exit 1; echo "Logged in"; exit 0 ;;
+  "auth login")
+    if [ -f "$F/auth_login_interrupt" ]; then
+      kill -INT "$PPID" 2>/dev/null; exit 130
+    fi
+    rm -f "$F/auth_fail"; echo "Logged in"; exit 0 ;;
   "repo view")
     jq -n --arg b "$(cat "$F/default_branch")" '{defaultBranchRef:{name:$b}}' | emit ;;
   "release list")
@@ -341,7 +347,8 @@ setup_env() {
   export BACKUP_PASS="test-backup-pass-SECRETVALUE"
   unset BRIDGEHOP_EXPECT_CERT BRIDGEHOP_MIN_VERSION_CODE \
         BRIDGEHOP_REQUIRE_ATTESTATION BRIDGEHOP_OFFLINE_VERIFY \
-        BRIDGEHOP_VERSION BRIDGEHOP_REPO FAKE_KEYTOOL_SEED BH_LANG || true
+        BRIDGEHOP_VERSION BRIDGEHOP_REPO FAKE_KEYTOOL_SEED BH_LANG \
+        BRIDGEHOP_READELF PREFIX || true
 }
 
 # ----------------------------------------------------------------- fixtures
@@ -427,6 +434,8 @@ test_basics() {
   rm "$STUBBIN/apksigner"
   run_cmd --doctor; assert_rc "doctor missing apksigner" 3
   assert_contains "doctor names missing tool" "$OUT" "MISSING apksigner"
+  assert_contains "doctor gives exact pkg fix" "$OUT" \
+    "fix: pkg install -y apksigner"
   # V5: fake gh really executes jq for --jq filters.
   local filtered
   filtered="$(gh repo view x/y --json defaultBranchRef --jq '.defaultBranchRef.name')"
@@ -715,6 +724,130 @@ BRIDGES
   assert_contains "recheck marks STABLE" "$OUT" "STABLE"
 }
 
+# Field findings 2026-12-31 (owner's phone): binutils ships no readelf,
+# tor/lyrebird absent, gh unauthenticated, git broken by libcrypto linkage.
+test_field_findings() {
+  # llvm-readelf fallback: doctor accepts it, alignment uses it.
+  setup_env
+  cat >"$STUBBIN/llvm-readelf" <<'FAKE_LLVM_READELF'
+#!/usr/bin/env bash
+echo "  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x001000 0x001000 R E 0x4000"
+FAKE_LLVM_READELF
+  chmod +x "$STUBBIN/llvm-readelf"
+  BRIDGEHOP_READELF=llvm-readelf run_cmd --doctor
+  assert_rc "doctor accepts llvm-readelf fallback" 0
+  assert_contains "doctor names llvm-readelf" "$OUT" "ok      llvm-readelf"
+  rm "$STUBBIN/zipalign"
+  make_apk "$T/align.apk" "$SIGNER_A"
+  printf '%s' "$SIGNER_A" >"$FAKE/variable.txt"
+  BRIDGEHOP_READELF=llvm-readelf BRIDGEHOP_EXPECT_CERT="$SIGNER_A" \
+    run_cmd --verify "$T/align.apk"
+  assert_rc "alignment verified via llvm-readelf" 0
+  assert_contains "alignment names llvm-readelf" "$OUT" "via llvm-readelf"
+  BRIDGEHOP_READELF=no-such-readelf run_cmd --doctor
+  assert_rc "doctor missing readelf/llvm-readelf" 3
+  assert_contains "doctor readelf fix is pkg llvm" "$OUT" \
+    "fix: pkg install -y llvm"
+
+  # tor/lyrebird absent: doctor prints the exact install command.
+  setup_env; rm "$STUBBIN/tor" "$STUBBIN/lyrebird"
+  run_cmd --doctor
+  assert_contains "doctor tor/lyrebird exact fix" "$OUT" \
+    "fix: pkg install -y tor lyrebird"
+
+  # Broken git linkage: doctor names it and prints exact repair commands.
+  setup_env
+  printf '#!/usr/bin/env bash\necho "CANNOT LINK EXECUTABLE git: library libcrypto.so.4 not found" >&2\nexit 127\n' \
+    >"$STUBBIN/git"; chmod +x "$STUBBIN/git"
+  run_cmd --doctor
+  assert_rc "doctor broken git" 3
+  assert_contains "doctor names broken git" "$OUT" "BROKEN git"
+  assert_contains "doctor repair upgrade" "$OUT" "pkg upgrade -y"
+  assert_contains "doctor repair reinstall" "$OUT" \
+    "pkg install --reinstall -y openssl git"
+  assert_contains "doctor repair mirror" "$OUT" "termux-change-repo"
+
+  # Bootstrap auto-repairs broken git and installs tor+lyrebird for
+  # --test-bridges (fake pkg restores the stub binaries).
+  setup_env
+  mkdir -p "$T/saved"; cp "$STUBBIN/tor" "$STUBBIN/lyrebird" "$T/saved/"
+  rm "$STUBBIN/tor" "$STUBBIN/lyrebird"
+  printf '#!/usr/bin/env bash\nexit 127\n' >"$STUBBIN/git"; chmod +x "$STUBBIN/git"
+  cat >"$STUBBIN/pkg" <<'FAKE_PKG'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_GH_DIR/pkg.log"
+case "$*" in
+  *"--reinstall"*)
+    printf '#!/usr/bin/env bash\n[ "$1" = --version ] && { echo "git version 2.0"; exit 0; }\nexit 1\n' \
+      >"$BH_TEST_STUBBIN/git"; chmod +x "$BH_TEST_STUBBIN/git" ;;
+  "install -y tor") cp "$BH_TEST_SAVED/tor" "$BH_TEST_STUBBIN/tor" ;;
+  "install -y lyrebird") cp "$BH_TEST_SAVED/lyrebird" "$BH_TEST_STUBBIN/lyrebird" ;;
+esac
+exit 0
+FAKE_PKG
+  chmod +x "$STUBBIN/pkg"; : >"$FAKE/pkg.log"
+  printf 'obfs4 192.0.2.10:443 cert=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA iat-mode=0\n' \
+    >"$T/one-bridge.txt"
+  BH_TEST_STUBBIN="$STUBBIN" BH_TEST_SAVED="$T/saved" \
+  PREFIX=/data/data/com.termux/files/usr BRIDGEHOP_SKIP_BOOTSTRAP=0 \
+    run_cmd --test-bridges "$T/one-bridge.txt"
+  assert_rc "bootstrap repair + bridge install run" 0
+  assert_contains "linkage auto-repaired" "$OUT" "linkage repaired"
+  assert_contains "bridge VERIFIED after bootstrap install" "$OUT" "VERIFIED"
+  assert_contains "pkg reinstall attempted" "$FAKE/pkg.log" \
+    "install --reinstall -y openssl git"
+  assert_contains "pkg tor installed" "$FAKE/pkg.log" "install -y tor"
+  assert_contains "pkg lyrebird installed" "$FAKE/pkg.log" "install -y lyrebird"
+
+  # lyrebird package unavailable -> obfs4proxy fallback candidate (obfs4).
+  setup_env
+  mkdir -p "$T/saved"; cp "$STUBBIN/lyrebird" "$T/saved/obfs4proxy"
+  rm "$STUBBIN/lyrebird"
+  cat >"$STUBBIN/pkg" <<'FAKE_PKG2'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_GH_DIR/pkg.log"
+case "$*" in
+  "install -y lyrebird") echo "Unable to locate package lyrebird" >&2; exit 1 ;;
+  "install -y obfs4proxy") cp "$BH_TEST_SAVED/obfs4proxy" "$BH_TEST_STUBBIN/obfs4proxy" ;;
+esac
+exit 0
+FAKE_PKG2
+  chmod +x "$STUBBIN/pkg"; : >"$FAKE/pkg.log"
+  printf 'obfs4 192.0.2.10:443 cert=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA iat-mode=0\n' \
+    >"$T/one-bridge.txt"
+  BH_TEST_STUBBIN="$STUBBIN" BH_TEST_SAVED="$T/saved" \
+  PREFIX=/data/data/com.termux/files/usr BRIDGEHOP_SKIP_BOOTSTRAP=0 \
+    run_cmd --test-bridges "$T/one-bridge.txt"
+  assert_rc "obfs4proxy fallback run" 0
+  assert_contains "obfs4proxy fallback labelled" "$OUT" "obfs4proxy fallback"
+  assert_contains "obfs4 VERIFIED via fallback" "$OUT" "VERIFIED"
+
+  # Login guidance: doctor + non-tty login name the device page and the
+  # resume path; no token is ever asked for in the terminal.
+  setup_env; : >"$FAKE/auth_fail"
+  run_cmd --doctor
+  assert_rc "doctor unauthenticated" 3
+  assert_contains "doctor login device URL" "$OUT" \
+    "https://github.com/login/device"
+  GH_TOKEN="" run_cmd --watch 55
+  assert_rc "non-tty login refused with guidance" 3
+  assert_contains "login guidance device URL" "$OUT" \
+    "https://github.com/login/device"
+  assert_contains "login guidance no token paste" "$OUT" \
+    "do NOT paste any token"
+  # Ctrl-C during device login: clean exit 130 with resume hint (tty only).
+  if script -qec 'true' /dev/null >/dev/null 2>&1; then
+    setup_env; : >"$FAKE/auth_fail"; : >"$FAKE/auth_login_interrupt"
+    OUT="$T/out.txt"; ERR="$T/err.txt"
+    ( unset GH_TOKEN
+      script -qec "bash '$AUTOPILOT' --watch 55" /dev/null ) \
+      >"$OUT" 2>"$ERR" </dev/null
+    RC=$?
+    assert_rc "Ctrl-C during login exits 130" 130
+    assert_contains "Ctrl-C resume hint" "$OUT" "re-run the same command"
+  fi
+}
+
 main() {
   test_basics
   test_verify_apk
@@ -725,6 +858,7 @@ main() {
   test_v3_v4_binding
   test_ci_failures
   test_bridges
+  test_field_findings
   printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
   [ "$FAIL" = 0 ] || { printf 'failed:%s\n' "$FAILED_NAMES"; exit 1; }
 }
