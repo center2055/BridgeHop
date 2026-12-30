@@ -120,6 +120,14 @@ pub fn redact_text(text: &str) -> String {
         .join(" ")
 }
 
+fn is_windows_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    // Drive path with either separator: C:\… or C:/…
+    (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        // UNC path: \\server\share\…
+        || s.starts_with("\\\\")
+}
+
 fn redact_word(word: &str) -> String {
     if word.contains("://") {
         return match word.split_once("://") {
@@ -127,9 +135,21 @@ fn redact_word(word: &str) -> String {
             None => word.to_string(),
         };
     }
+    // KEY="C:\…\control_auth_cookie" (PROTOCOLINFO shape): the value is a
+    // path even when the key is not in SENSITIVE_KEYS.
+    if let Some((key, value)) = word.split_once('=') {
+        let value = value.trim_matches('"');
+        if is_windows_path(value) || value.starts_with('/') {
+            return format!("{key}=[path]");
+        }
+    }
     if word.starts_with('/')
         || word.starts_with("~/")
-        || (word.len() > 2 && word.as_bytes()[1] == b':' && word.as_bytes()[2] == b'\\')
+        || is_windows_path(word)
+        // Tail of a spaced Windows path split by whitespace
+        // (C:\Users\John Doe\pt.exe -> "Doe\pt.exe"): any backslash in a
+        // diagnostic word is path-shaped; bridge params never contain one.
+        || word.contains('\\')
     {
         return "[path]".to_string();
     }
@@ -195,5 +215,17 @@ mod tests {
             assert!(!out.contains(leaked), "{leaked} leaked in {out}");
         }
         assert!(out.contains("[path]"), "{out}");
+
+        // Windows path shapes (T14): drive with either separator, UNC,
+        // quoted KEY="…" value, and the tail of a spaced path.
+        let out = redact_text(
+            "cookie C:/Users/secret-name/control_auth_cookie unc \
+             \\\\server\\share\\secret COOKIEFILE=\"C:\\Users\\secret-name\\cookie\" \
+             spaced C:\\Users\\John Doe\\pt.exe end",
+        );
+        for leaked in ["secret-name", "server", "share", "John", "Doe", "pt.exe"] {
+            assert!(!out.contains(leaked), "{leaked} leaked in {out}");
+        }
+        assert!(out.contains("COOKIEFILE=[path]"), "{out}");
     }
 }

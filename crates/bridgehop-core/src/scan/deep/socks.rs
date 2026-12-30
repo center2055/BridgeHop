@@ -165,8 +165,12 @@ mod tests {
                 s.write_all(&[0x05, 0x00]).await.unwrap();
             }
             // connect request: VER, CMD, RSV, ATYP, ...
+            // A client that rejects our method selection (T13 test) hangs
+            // up here; EOF is a clean exit for the mock, not a panic.
             let mut head = [0u8; 4];
-            s.read_exact(&mut head).await.unwrap();
+            if s.read_exact(&mut head).await.is_err() {
+                return;
+            }
             let addr_len = match head[3] {
                 0x01 => 4,
                 0x04 => 16,
@@ -191,9 +195,16 @@ mod tests {
     async fn connect_no_auth() {
         let proxy = mock_server(false).await;
         let cancel = CancellationToken::new();
-        let ms = socks5_connect(proxy, "1.2.3.4", 443, None, Duration::from_secs(2), &cancel)
-            .await
-            .unwrap();
+        let ms = socks5_connect(
+            proxy,
+            "1.2.3.4",
+            443,
+            None,
+            Duration::from_secs(5), /* Windows CI runners are slow on loopback */
+            &cancel,
+        )
+        .await
+        .unwrap();
         let _ = ms;
     }
 
@@ -208,7 +219,7 @@ mod tests {
             "1.2.3.4",
             443,
             Some(("cert=abc;iat-mode=0", "x")),
-            Duration::from_secs(2),
+            Duration::from_secs(5), /* Windows CI runners are slow on loopback */
             &cancel,
         )
         .await
@@ -225,7 +236,7 @@ mod tests {
             "bridge.example.net",
             443,
             Some(("cert=abc;iat-mode=0", "x")),
-            Duration::from_secs(2),
+            Duration::from_secs(5), /* Windows CI runners are slow on loopback */
             &cancel,
         )
         .await

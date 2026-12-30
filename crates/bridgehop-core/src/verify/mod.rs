@@ -452,6 +452,20 @@ pub fn ensure_space_free_pt_path(src: &Path, workdir: &Path) -> std::io::Result<
     } else {
         "pt-client"
     });
+    // The work dir itself may contain whitespace/non-ASCII (e.g. a
+    // Windows username with a space under %TEMP%). Never hand tor a
+    // spaced path (T4): fail visibly instead of starting no transport.
+    if dest
+        .to_string_lossy()
+        .chars()
+        .any(|c| c.is_whitespace() || !c.is_ascii())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "work directory path contains whitespace or non-ASCII; \
+             cannot place a space-free PT binary",
+        ));
+    }
     std::fs::copy(src, &dest)?;
     #[cfg(unix)]
     {
@@ -470,7 +484,13 @@ pub fn build_torrc(
     owning_pid: u32,
 ) -> Result<String, FailureCode> {
     validate_bridge_line_for_torrc(&bridge.raw)?;
-    let dir = data_dir.to_string_lossy();
+    // Windows paths: torrc is whitespace-delimited and backslash is
+    // special in tor's parser, so write forward slashes and refuse a
+    // whitespace data dir rather than emitting a broken line (T4).
+    let dir = data_dir.to_string_lossy().replace('\\', "/");
+    if dir.chars().any(|c| c.is_whitespace()) {
+        return Err(FailureCode::InternalError);
+    }
     let mut out = String::new();
     out.push_str(&format!("DataDirectory {dir}\n"));
     out.push_str("SocksPort 127.0.0.1:auto\n");
@@ -479,7 +499,7 @@ pub fn build_torrc(
     out.push_str("CookieAuthentication 1\n");
     out.push_str("UseBridges 1\n");
     if let Some((transports, path)) = pt {
-        let p = path.to_string_lossy();
+        let p = path.to_string_lossy().replace('\\', "/");
         if p.chars().any(|c| c.is_whitespace()) {
             // Refuse rather than quote: quoting silently breaks PT startup.
             return Err(FailureCode::InternalError);
@@ -557,6 +577,19 @@ mod tests {
             1
         )
         .is_err());
+        // Windows paths are written with forward slashes; a spaced data
+        // dir is refused, never emitted as a broken torrc line.
+        let torrc = build_torrc(
+            Path::new(r"C:\Users\runner\AppData\Local\Temp\bh"),
+            &bridge,
+            Some(("obfs4", Path::new(r"C:\tools\lyrebird.exe"))),
+            1,
+        )
+        .unwrap();
+        assert!(torrc.contains("DataDirectory C:/Users/runner/AppData/Local/Temp/bh\n"));
+        assert!(torrc.contains("ClientTransportPlugin obfs4 exec C:/tools/lyrebird.exe\n"));
+        assert!(!torrc.contains('\\'));
+        assert!(build_torrc(Path::new(r"C:\Users\John Doe\Temp\bh"), &bridge, None, 1).is_err());
         // Control-char injection in bridge line refused.
         let mut evil = bridge.clone();
         evil.raw = "obfs4 1.2.3.4:443\nSocksPort 0.0.0.0:9050".into();
@@ -567,20 +600,38 @@ mod tests {
 
     #[test]
     fn pt_path_with_spaces_and_persian_is_copied_space_free() {
-        let base = std::env::temp_dir().join(format!("bh-ptpath-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "bh-ptpath-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let src_dir = base.join("مسیر نصب با فاصله");
         std::fs::create_dir_all(&src_dir).unwrap();
         let src = src_dir.join("lyrebird");
         std::fs::write(&src, b"fake-pt").unwrap();
         let work = base.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let out = ensure_space_free_pt_path(&src, &work).unwrap();
-        assert!(!out.to_string_lossy().chars().any(|c| c.is_whitespace()));
-        assert_eq!(std::fs::read(&out).unwrap(), b"fake-pt");
-        // Already space-free ASCII path is used as-is.
-        let plain = work.join("lyrebird");
-        std::fs::write(&plain, b"x").unwrap();
-        assert_eq!(ensure_space_free_pt_path(&plain, &work).unwrap(), plain);
+        if work
+            .to_string_lossy()
+            .chars()
+            .any(|c| c.is_whitespace() || !c.is_ascii())
+        {
+            // %TEMP% itself is spaced (Windows username with a space):
+            // equivalent behaviour is a visible refusal, never a spaced
+            // path handed to tor.
+            assert!(ensure_space_free_pt_path(&src, &work).is_err());
+        } else {
+            let out = ensure_space_free_pt_path(&src, &work).unwrap();
+            assert!(!out.to_string_lossy().chars().any(|c| c.is_whitespace()));
+            assert_eq!(std::fs::read(&out).unwrap(), b"fake-pt");
+            // Already space-free ASCII path is used as-is.
+            let plain = work.join("lyrebird");
+            std::fs::write(&plain, b"x").unwrap();
+            assert_eq!(ensure_space_free_pt_path(&plain, &work).unwrap(), plain);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

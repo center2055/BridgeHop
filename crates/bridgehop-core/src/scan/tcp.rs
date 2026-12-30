@@ -214,10 +214,25 @@ mod tests {
         let live_addr = live.local_addr().unwrap();
         assert_ne!(dead_addr, live_addr);
         drop(dead);
+        // A parallel test/process may be handed the freed ephemeral port
+        // (Windows recycles them fast); only proceed once the dead address
+        // really refuses, retrying setup a bounded number of times.
+        let mut dead_addr = dead_addr;
+        for _ in 0..20 {
+            match tokio::net::TcpStream::connect(dead_addr).await {
+                Err(_) => break,
+                Ok(_) => {
+                    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    dead_addr = l.local_addr().unwrap();
+                    assert_ne!(dead_addr, live_addr);
+                    drop(l);
+                }
+            }
+        }
         let cancel = CancellationToken::new();
         let probe = connect_staggered(
             vec![dead_addr, live_addr],
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(5),
             Duration::from_millis(10),
             &cancel,
         )
@@ -231,6 +246,9 @@ mod tests {
         // D24: an unroutable target must fail at the deadline, not after a
         // fresh timeout per stage.
         let cancel = CancellationToken::new();
+        // Warm up (DNS cache, allocator, timer) so the 500 ms bound below
+        // measures the deadline logic, not cold-start on a loaded runner.
+        let _ = probe_tcp("10.255.255.1", 9, Instant::now(), &cancel).await;
         let started = Instant::now();
         // Deadline already passed: no stage may start a fresh timeout.
         let err = probe_tcp("10.255.255.1", 9, Instant::now(), &cancel)

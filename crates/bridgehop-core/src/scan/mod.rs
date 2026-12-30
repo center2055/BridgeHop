@@ -432,6 +432,29 @@ mod tests {
         });
     }
 
+    /// A port nothing listens on, verified refused. After dropping the
+    /// listener a parallel test/process may be handed the same ephemeral
+    /// port (Windows recycles them fast, no TIME_WAIT reservation), which
+    /// would invert "dead target" assertions; retry setup, bounded, until
+    /// the port really refuses. Final assertions are unchanged.
+    async fn dead_port(exclude: Option<u16>) -> u16 {
+        for _ in 0..20 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            if Some(port) == exclude {
+                continue;
+            }
+            drop(listener);
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+            {
+                return port;
+            }
+        }
+        panic!("could not obtain a refused loopback port");
+    }
+
     #[tokio::test]
     async fn reachable_local_listener() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -456,9 +479,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_closed_port() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener); // nothing listens here now
+        let port = dead_port(None).await; // nothing listens here now
 
         let bridge = parse_bridge_line(&format!("127.0.0.1:{port} {FP}")).unwrap();
         let cancel = CancellationToken::new();
@@ -510,12 +531,10 @@ mod tests {
         // Bind the live listener before dropping the dead one so the OS
         // cannot hand the dead port straight back (Windows reuses
         // ephemeral ports aggressively); the two fronts must differ.
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_port = dead.local_addr().unwrap().port();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_port = listener.local_addr().unwrap().port();
+        let dead_port = dead_port(Some(live_port)).await;
         assert_ne!(dead_port, live_port);
-        drop(dead);
         accept_and_close(listener);
         let bridge = parse_bridge_line(&format!(
             "snowflake 192.0.2.3:80 {FP} url=https://broker.example/ \
@@ -524,12 +543,9 @@ mod tests {
         .unwrap();
         assert_eq!(bridge.front_targets.len(), 2);
         let cancel = CancellationToken::new();
-        let res = probe_bridge(
-            &bridge,
-            Duration::from_secs(5), /* Windows CI runners are slow to refuse/close loopback */
-            &cancel,
-        )
-        .await;
+        // Both fronts share one deadline (D24); give the pair 10 s so a
+        // slow Windows refusal on front 1 cannot starve front 2.
+        let res = probe_bridge(&bridge, Duration::from_secs(10), &cancel).await;
         assert_eq!(res.probed_port, live_port);
         assert!(res.detail.contains("front 2/2"), "{}", res.detail);
         assert!(res.detail.contains("cheap probe only"), "{}", res.detail);

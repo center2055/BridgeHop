@@ -192,7 +192,11 @@ impl Store {
                 if version < 3 {
                     let backup = path.with_extension(format!("db.bak-v{version}"));
                     if !backup.exists() {
-                        let _ = std::fs::copy(&path, &backup);
+                        // Visible error (D11): a failed backup must not be
+                        // swallowed — migrating without one risks user data,
+                        // and on Windows a sharing violation would otherwise
+                        // surface only as a missing backup file.
+                        std::fs::copy(&path, &backup)?;
                     }
                 }
             }
@@ -993,7 +997,14 @@ mod tests {
 
     #[test]
     fn migration_from_v2_file_backs_up_and_preserves_data() {
-        let dir = std::env::temp_dir().join(format!("bh-migrate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "bh-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bridgehop.db");
         {

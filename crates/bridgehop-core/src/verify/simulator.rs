@@ -70,12 +70,16 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     fn short_timeouts() -> Timeouts {
+        // Generous for loaded Windows runners (timer granularity ~15.6 ms,
+        // AV scanning): the stall trap sleeps 5 s, so a 1 s stall budget
+        // still classifies it, and throttled chunks (20 ms apart) cannot
+        // be mistaken for a stall by scheduling delay alone.
         Timeouts {
-            handshake: Duration::from_secs(2),
-            bootstrap_total: Duration::from_secs(5),
-            bootstrap_no_progress: Duration::from_secs(2),
-            first_byte: Duration::from_secs(2),
-            data_stall: Duration::from_millis(300),
+            handshake: Duration::from_secs(5),
+            bootstrap_total: Duration::from_secs(10),
+            bootstrap_no_progress: Duration::from_secs(5),
+            first_byte: Duration::from_secs(5),
+            data_stall: Duration::from_secs(1),
         }
     }
 
@@ -95,6 +99,10 @@ mod tests {
                 let Ok((mut s, _)) = listener.accept().await else {
                     return;
                 };
+                // Nagle + Windows delayed-ACK (~200 ms) would burst the
+                // throttling scenario's small chunks against the stall
+                // deadline; the scenario measures stall logic, not TCP.
+                let _ = s.set_nodelay(true);
                 // greeting: VER NMETHODS METHODS
                 let mut g = [0u8; 2];
                 if s.read_exact(&mut g).await.is_err() {
@@ -157,10 +165,20 @@ mod tests {
 
     #[tokio::test]
     async fn sim_tcp_refused() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let err = tokio::net::TcpStream::connect(addr).await.unwrap_err();
+        // Bounded setup retry: a parallel test/process may be handed the
+        // freed ephemeral port (Windows recycles fast), making connect
+        // succeed; only a refused connect proves the classification.
+        let mut refused = None;
+        for _ in 0..20 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            if let Err(err) = tokio::net::TcpStream::connect(addr).await {
+                refused = Some(err);
+                break;
+            }
+        }
+        let err = refused.expect("a closed loopback port must refuse");
         assert_eq!(classify_tcp_error(err.kind()), FailureCode::TcpRefused);
     }
 
@@ -194,7 +212,7 @@ mod tests {
             .await
             .unwrap();
         let mut buf = [0u8; 64];
-        let outcome = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
         // Either reset error or EOF: never a TLS ServerHello.
         match outcome {
             Ok(Ok(0)) | Ok(Err(_)) => {}
@@ -416,6 +434,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
+            let _ = s.set_nodelay(true);
             let mut buf = vec![0u8; 4096];
             let mut pending = String::new();
             loop {
@@ -477,27 +496,34 @@ mod tests {
     #[tokio::test]
     async fn fake_control_safecookie_ok_and_impostor_rejected() {
         let cookie = [42u8; 32];
-        let dir = std::env::temp_dir().join(format!("bh-cookie-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "bh-cookie-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let cookie_path = dir.join("control_auth_cookie");
         std::fs::write(&cookie_path, cookie).unwrap();
 
         let addr = fake_control(cookie, true).await;
-        let mut client = ControlClient::connect(addr, Duration::from_secs(2))
+        let mut client = ControlClient::connect(addr, Duration::from_secs(5))
             .await
             .unwrap();
-        let (methods, _file, version) = client.protocolinfo(Duration::from_secs(2)).await.unwrap();
+        let (methods, _file, version) = client.protocolinfo(Duration::from_secs(5)).await.unwrap();
         assert!(methods.iter().any(|m| m == "SAFECOOKIE"));
         assert_eq!(version.as_deref(), Some("0.4.8.0"));
         client
-            .safecookie_auth(&cookie_path, Duration::from_secs(2))
+            .safecookie_auth(&cookie_path, Duration::from_secs(5))
             .await
             .unwrap();
         // PT events unsupported on this fake => 552, core fallback succeeds.
         let reply = client
             .command(
                 &format!("SETEVENTS {}", super::super::control::EVENTS_FULL),
-                Duration::from_secs(2),
+                Duration::from_secs(5),
             )
             .await
             .unwrap();
@@ -505,7 +531,7 @@ mod tests {
         let reply = client
             .command(
                 &format!("SETEVENTS {}", super::super::control::EVENTS_CORE),
-                Duration::from_secs(2),
+                Duration::from_secs(5),
             )
             .await
             .unwrap();
@@ -514,11 +540,11 @@ mod tests {
         // Impostor control port (bad server hash) must be rejected before
         // the client hash is revealed.
         let addr = fake_control(cookie, false).await;
-        let mut client = ControlClient::connect(addr, Duration::from_secs(2))
+        let mut client = ControlClient::connect(addr, Duration::from_secs(5))
             .await
             .unwrap();
         let err = client
-            .safecookie_auth(&cookie_path, Duration::from_secs(2))
+            .safecookie_auth(&cookie_path, Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(err.contains("mismatch"), "{err}");
@@ -531,7 +557,14 @@ mod tests {
     #[tokio::test]
     async fn fake_pt_early_exit_and_stderr_flood_do_not_hang() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("bh-fakept-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "bh-fakept-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
 
         // Early exit with CMETHOD-ERROR.
@@ -570,5 +603,41 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("CMETHOD obfs4"));
         assert!(out.stderr.len() > 500_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows equivalent of the unix fake-PT test: cmd.exe stands in for
+    /// the PT process; early exit and a stderr flood must not hang the
+    /// piped-output drain.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn fake_pt_early_exit_and_stderr_flood_do_not_hang() {
+        let out = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "echo CMETHOD-ERROR obfs4 no such transport & echo CMETHODS DONE & exit 1",
+                ])
+                .output(),
+        )
+        .await
+        .expect("fake PT must not hang")
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("CMETHOD-ERROR"));
+
+        let out = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "for /L %i in (1,1,50000) do @echo log line %i 1>&2 & echo CMETHOD obfs4 socks5 127.0.0.1:41000 & echo CMETHODS DONE",
+                ])
+                .output(),
+        )
+        .await
+        .expect("stderr flood must not deadlock")
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("CMETHOD obfs4"));
+        assert!(out.stderr.len() > 500_000);
     }
 }

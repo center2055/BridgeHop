@@ -211,6 +211,19 @@ fn host_port_of(url: &str) -> Option<(String, u16)> {
         .unwrap_or((url, 443));
     let authority = rest.0.split(['/', '?', '#']).next()?;
     let authority = authority.rsplit('@').next()?;
+    // Bracketed IPv6 authority: [::1] or [::1]:8443 — the generic
+    // host:port split would cut inside the brackets.
+    if let Some(rest6) = authority.strip_prefix('[') {
+        let (host, tail) = rest6.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        return match tail.strip_prefix(':') {
+            Some(port) => Some((host.to_string(), port.parse().ok()?)),
+            None if tail.is_empty() => Some((host.to_string(), rest.1)),
+            None => None,
+        };
+    }
     if let Some((host, port)) = authority.rsplit_once(':') {
         if !host.is_empty() {
             return Some((
@@ -480,7 +493,14 @@ mod tests {
 
     #[test]
     fn warm_cache_copies_only_directory_data() {
-        let base = std::env::temp_dir().join(format!("bh-warm-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "bh-warm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let src = base.join("src");
         let dst = base.join("dst");
         std::fs::create_dir_all(&src).unwrap();
@@ -541,6 +561,11 @@ mod tests {
             host_port_of("example.ir:8443/x"),
             Some(("example.ir".into(), 8443))
         );
+        assert_eq!(host_port_of("https://[::1]/x"), Some(("::1".into(), 443)));
+        assert_eq!(
+            host_port_of("https://[2001:db8::1]:8443/x"),
+            Some(("2001:db8::1".into(), 8443))
+        );
     }
 
     #[tokio::test]
@@ -558,6 +583,7 @@ mod tests {
         let upstream_addr = upstream.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = upstream.accept().await {
+                let _ = sock.set_nodelay(true);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 64];
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -579,9 +605,21 @@ mod tests {
                 });
             }
         });
-        assert!(socks_health(upstream_addr, Duration::from_secs(2)).await);
-        let dead: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
-        assert!(!socks_health(dead, Duration::from_millis(500)).await);
+        assert!(socks_health(upstream_addr, Duration::from_secs(5)).await);
+        // Dead upstream: an ephemeral port verified unhealthy (not a
+        // well-known port something might actually listen on), bounded
+        // retry against ephemeral reuse by a parallel test.
+        let mut dead = None;
+        for _ in 0..20 {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            drop(l);
+            if addr != upstream_addr && !socks_health(addr, Duration::from_secs(5)).await {
+                dead = Some(addr);
+                break;
+            }
+        }
+        let dead = dead.expect("a closed loopback port must be unhealthy");
         let ups = vec![
             ConnectUpstream {
                 label: "dead".into(),
@@ -600,8 +638,19 @@ mod tests {
         drop(bind_listener);
         let cancel2 = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn(run_connect_forwarder(bind, ups, cancel2.clone()));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut client = TcpStream::connect(bind).await.unwrap();
+        // Wait until the forwarder is actually listening (bounded retry)
+        // instead of a fixed sleep a loaded Windows runner can outrun.
+        let mut client = None;
+        for _ in 0..100 {
+            match TcpStream::connect(bind).await {
+                Ok(stream) => {
+                    client = Some(stream);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        let mut client = client.expect("forwarder must start listening");
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut reply = [0u8; 2];

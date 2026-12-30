@@ -176,3 +176,28 @@ and host: OK. Local gates after fix: fmt 0, clippy core+cli
 `-D warnings` 0, tests 111 passed / 1 live ignored, cargo deny 0,
 UI locales 8×190 parity + svelte-check 0/0, Termux 103/103.
 Windows CI green is UNVERIFIED until parent pushes and CI reruns.
+
+### Windows CI test-step hardening (run 52793896345)
+
+After the clippy fix, windows-latest still failed (ubuntu/macOS/front
+end green); the Test step was running on Windows for the first time.
+Proactive audit of all 112 core/cli tests for Windows semantics
+(rename-over-existing, open-file deletion, permissions, symlinks,
+backslashes, loopback error kinds, ephemeral reuse, IPv6, process
+spawn/kill, temp cleanup, CRLF, case-insensitive FS, timer
+granularity). No certain failure found; hazards fixed anyway:
+remaining 2 s SOCKS/staggered/control budgets raised to the 5 s
+Windows convention; simulator data_stall 300 ms -> 1 s (timer
+granularity); dead-port tests verify refusal with bounded setup
+retry (ephemeral-port reuse by parallel tests); shared-deadline
+front pair 10 s; deadline-test warm-up; SOCKS mock EOF = clean exit;
+unique pid+nanos temp dirs; pre-migration backup errors propagated;
+connect-forwarder connect-retry instead of fixed sleep;
+ensure_space_free_pt_path refuses visibly when the work dir itself
+is spaced/non-ASCII (never hand tor a spaced path, T4); Windows
+cmd.exe equivalent of the unix fake-PT flood test. Assertions
+unchanged, no #[ignore] added. Local gates: fmt 0, clippy core+cli
+-D warnings 0, tests 111 passed / 1 live ignored, cargo deny ok,
+UI locales 8x190 + svelte-check 0/0, Termux 103/103. Windows CI
+green UNVERIFIED until parent pushes + rerun; owner screenshot of
+the failing test name would pinpoint any remainder.
