@@ -224,6 +224,7 @@ pub async fn fetch_via_tor(
     let mut buf: Vec<u8> = Vec::new();
     let mut first_byte_ms = None;
     let mut header_end: Option<usize> = None;
+    let mut content_length: Option<u64> = None;
     let mut status = 0u16;
     loop {
         let mut chunk = [0u8; 16384];
@@ -253,10 +254,19 @@ pub async fn fetch_via_tor(
             if let Some(pos) = find(&buf, b"\r\n\r\n") {
                 header_end = Some(pos + 4);
                 status = parse_status(&buf[..pos]).unwrap_or(0);
+                content_length = parse_content_length(&buf[..pos]);
             }
         }
         if body_len(&buf, header_end) >= max_bytes {
             break;
+        }
+        // A complete body per Content-Length ends the fetch even if the
+        // server keeps the connection open; waiting for EOF would
+        // misclassify a finished transfer as a data stall.
+        if let Some(cl) = content_length {
+            if body_len(&buf, header_end) >= cl {
+                break;
+            }
         }
         if buf.len() as u64 > max_bytes + 65536 {
             break;
@@ -282,6 +292,18 @@ fn body_len(buf: &[u8], header_end: Option<usize>) -> u64 {
         Some(end) => buf.len().saturating_sub(end) as u64,
         None => 0,
     }
+}
+
+fn parse_content_length(headers: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(headers).ok()?;
+    text.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse().ok()
+        } else {
+            None
+        }
+    })
 }
 
 fn parse_status(headers: &[u8]) -> Option<u16> {

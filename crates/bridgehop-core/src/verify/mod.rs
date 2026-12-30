@@ -608,6 +608,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
+        std::fs::create_dir_all(&base).unwrap();
         let src_dir = base.join("مسیر نصب با فاصله");
         std::fs::create_dir_all(&src_dir).unwrap();
         let src = src_dir.join("lyrebird");

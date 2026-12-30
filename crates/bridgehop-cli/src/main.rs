@@ -40,7 +40,9 @@ enum Command {
     /// 100%, then real data over a circuit. VERIFIED only after S4.
     /// Exit 0 = at least one VERIFIED, 1 = none verified, 2 = error.
     /// JSON on stdout, diagnostics on stderr.
-    Verify(VerifyArgs),
+    /// Boxed: VerifyArgs is large (328 bytes on Windows) and would
+    /// otherwise trip clippy::large_enum_variant there.
+    Verify(Box<VerifyArgs>),
     /// Check what this machine can run (tor / lyrebird presence).
     /// Exit 0 = verification possible, 1 = tor missing, 2 = error.
     Doctor(DoctorArgs),
@@ -359,7 +361,7 @@ async fn main() -> ExitCode {
         Command::History(args) => run_history(args),
         Command::Export(args) => run_export(args).await,
         Command::Capabilities(args) => run_capabilities(args),
-        Command::Verify(args) => run_verify(args).await,
+        Command::Verify(args) => run_verify(*args).await,
         Command::Doctor(args) => run_doctor(args).await,
         Command::PanicWipe(args) => run_panic_wipe(args),
         Command::FlightReplay(args) => run_flight_replay(args),

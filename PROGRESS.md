@@ -201,3 +201,27 @@ unchanged, no #[ignore] added. Local gates: fmt 0, clippy core+cli
 UI locales 8x190 + svelte-check 0/0, Termux 103/103. Windows CI
 green UNVERIFIED until parent pushes + rerun; owner screenshot of
 the failing test name would pinpoint any remainder.
+
+## Windows CI root cause found by local reproduction (2026-12-30)
+
+No screenshot needed: zig 0.17.1 (sha256 verified against
+ziglang.org index) + cargo-zigbuild cross-compiled core+cli for
+x86_64-pc-windows-gnu. Cross-clippy revealed the actual CI
+failure, still in the Clippy step: `clippy::large_enum_variant`
+on CLI `Command::Verify` — VerifyArgs is 328 bytes on Windows
+(under the threshold on Linux). Fixed by boxing the variant;
+windows clippy --all-targets -D warnings now exit 0.
+
+Full windows-gnu test suite then run under Wine 12.0-rc2
+(LANG=C.UTF-8): initially 109 passed / 2 failed —
+`sim_throttling_still_completes_below_stall` (DataStall after all
+4096 bytes: fetch waited for EOF instead of honouring
+Content-Length; fixed in production code) and the Persian-path
+test (Wine locale artifact, passes with UTF-8 locale; real
+Windows is Unicode-native). After the fix: **111 passed / 0
+failed / 1 ignored under Wine**, CLI tests 0/0. Local gates:
+fmt 0, clippy -D warnings 0, tests 111, deny ok, UI check/build
+0, locales 8x190, Termux 103/103. Commit 333efdb. Windows CI
+green still UNVERIFIED until parent pushes + rerun, but both
+the clippy and test steps are now reproduced green locally for
+the Windows target.
