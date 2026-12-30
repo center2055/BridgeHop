@@ -5,9 +5,15 @@ A lightweight, cross-platform **Tor bridge reachability scanner** with a modern 
 ![BridgeHop](docs/images/bridgehop-scan.png)
 
 BridgeHop tests whether Tor bridges are reachable from your network across **all bridge
-types** — `vanilla`, `obfs4`, `webtunnel`, `snowflake`, `meek`, `conjure`, and `dnstt` — so
-you can quickly find bridges that actually work where you are. It ships with built-in bridge
-lists and live sources, and you can add your own.
+types** — `vanilla`, `obfs4`, `webtunnel`, `snowflake`, `meek`, `conjure`, and `dnstt`. It ships
+with built-in bridge lists and live sources, and you can add your own.
+
+> **What a result means (honestly):** a TCP/TLS reachability pass proves only that the
+> endpoint or front host answered from your network — it is **not** proof that the bridge
+> carries Tor traffic. The optional desktop *deep verify* (obfs4) additionally proves a real
+> pluggable-transport handshake. Full verification — an isolated Tor bootstrapping through
+> the bridge and moving real data — is specified in `docs/SPEC.md` and is not yet
+> implemented; BridgeHop never labels a bridge "verified" without that evidence.
 
 Built with [Tauri](https://tauri.app) (a small Rust core + web UI) and a matching command-line
 companion that shares the same engine.
@@ -16,15 +22,18 @@ companion that shares the same engine.
 
 - **Reachability checks for every transport**
   - Fast TCP-connect probe for direct transports (`vanilla`, `obfs4`, …).
-  - Front-host TLS probe on `:443` for fronted/broker transports (`snowflake`, `meek`,
-    `conjure`, `dnstt`, `webtunnel`) — a completed TLS handshake confirms fronting works.
+  - Front-host TLS probe (on the line's explicit port, else `:443`) for fronted/broker
+    transports (`snowflake`, `meek`, `conjure`, `dnstt`, `webtunnel`) — a completed TLS
+    handshake shows the front host is reachable; a failed handshake is reported as a TLS
+    failure, never as "fronted".
 - **Built-in lists & live sources** — the community bridge collector (with mirror fallback),
   built-in defaults for fronted transports, and your own bridges (pasted or imported from a file).
   Fetched lists are cached and served (stale) when you're offline.
 - **Deep verify** (desktop) — optionally launch the real obfs4 client (lyrebird/obfs4proxy) to
   confirm an actual handshake; prompts you to install it if it's missing.
-- **Scan history & reliability** — every scan is recorded; the Library ranks bridges by uptime
-  and latency across runs.
+- **Scan history & reliability** — every eligible probe (success and failure) is recorded;
+  the Library lists bridges with at least one real success and ranks them by the Wilson
+  lower bound of their observed success rate, then latency. Cancelled probes never count.
 - **Import / export** — plain lines, `torrc`, JSON files, and per-bridge QR codes for sharing.
 - **CLI companion** — scriptable scanning and exporting that shares the app's engine and database.
 - **8 languages** — English, German, French, Russian, Simplified Chinese, South Azerbaijani,

@@ -3,7 +3,14 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
-export type Reachability = 'reachable' | 'slow' | 'unreachable' | 'unparsed' | 'fronted';
+export type Reachability =
+  | 'reachable'
+  | 'slow'
+  | 'unreachable'
+  | 'unparsed'
+  | 'fronted'
+  | 'cancelled'
+  | 'unsupported';
 
 export interface DeepResult {
   ok: boolean;
@@ -25,11 +32,22 @@ export interface ScanResult {
   deep: DeepResult | null;
 }
 
+/**
+ * Typed verdict (mirrors core `ScanResult::is_working`): S1 passed and, if a
+ * deep PT handshake ran, it passed too. A failed deep check is never working.
+ */
+export function isWorking(r: ScanResult): boolean {
+  const s1 = r.reachability === 'reachable' || r.reachability === 'slow' || r.reachability === 'fronted';
+  return s1 && (r.deep === null || r.deep.ok);
+}
+
 export interface ScanRequest {
   lines: string[];
   workers: number;
   timeoutMs: number;
   deep?: boolean;
+  /** Explicit consent to lift the T11 safety caps and scan the whole list. */
+  fullScan?: boolean;
   source?: string;
 }
 
@@ -46,6 +64,8 @@ export interface RunSummary {
   fronted: number;
   unreachable: number;
   unparsed: number;
+  cancelled: number;
+  unsupported: number;
 }
 
 export interface Reliability {
@@ -55,6 +75,8 @@ export interface Reliability {
   country: string | null;
   asn: number | null;
   uptime: number;
+  wilson_lower: number;
+  successes: number;
   probes: number;
   avg_ms: number | null;
   last_unix: number;
@@ -72,6 +94,9 @@ export interface FetchResult {
   lines: string[];
   source: string;
   stale?: boolean;
+  from_cache?: boolean;
+  fetched_unix?: number | null;
+  cache_age_secs?: number | null;
 }
 
 export const SOURCE_TRANSPORTS = [
@@ -117,6 +142,7 @@ export async function startScan(request: ScanRequest): Promise<ScanResult[]> {
       workers: request.workers,
       timeout_ms: request.timeoutMs,
       deep: request.deep ?? false,
+      full_scan: request.fullScan ?? false,
       source: request.source ?? null
     }
   });

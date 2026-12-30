@@ -1,10 +1,10 @@
 //! Tier T2: front-host probe for fronted / broker transports.
 //!
-//! OnionHop probes the broker/front host on `:443` with a plain TCP connect. BridgeHop keeps
-//! that reachability signal and adds a best-effort TLS handshake: a completed handshake is
-//! stronger evidence that domain fronting actually works from this network. The TLS step never
-//! causes a false negative — as long as the TCP connect succeeds the bridge reports as `Fronted`,
-//! and the handshake outcome is surfaced only in the detail string.
+//! Probes each real front target (D5: connect host + SNI from `fronts=`/
+//! `addr=`/`servername=`, never the `url=` HTTP host) with TCP + TLS. This is
+//! a cheap S1 probe, not the real client (T3: lyrebird may use uTLS, SNI
+//! lists and pinning), so a failure here orders candidates — it never proves
+//! the bridge dead, and the detail string says so.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
-use super::tcp::{describe_io_error, resolve};
+use super::tcp::{probe_tcp, remaining};
 
 /// Shared client TLS config trusting the webpki root set, built with the ring crypto provider.
 static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
@@ -31,28 +31,22 @@ static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
     Arc::new(config)
 });
 
-/// Probe a front/broker host. On a successful TCP connect returns `(tcp_ms, tls_ok)`; otherwise
-/// a short error description.
+/// Probe a front/broker target: dial `host:port`, then TLS with `sni` as the
+/// Server Name Indication (D5 — for domain fronting the SNI is the front,
+/// while the HTTP Host inside would be the url= host; the cheap probe never
+/// sends that HTTP request). All stages share the absolute `deadline`
+/// (D24); DNS answers are tried staggered (D23). On a successful TCP
+/// connect returns `(tcp_ms, tls_ok, winner)`; otherwise a short error.
 pub(crate) async fn probe_front(
     host: &str,
     port: u16,
-    timeout: Duration,
+    sni: &str,
+    deadline: Instant,
     cancel: &CancellationToken,
-) -> Result<(u32, bool), String> {
-    let addr = resolve(host, port, timeout, cancel).await?;
-    let start = Instant::now();
-    let stream = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err("cancelled".to_string()),
-        result = tokio::time::timeout(timeout, TcpStream::connect(addr)) => match result {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => return Err(describe_io_error(&err)),
-            Err(_) => return Err("timed out".to_string()),
-        }
-    };
-    let tcp_ms = start.elapsed().as_millis() as u32;
-    let tls_ok = try_tls_handshake(stream, host, timeout, cancel).await;
-    Ok((tcp_ms, tls_ok))
+) -> Result<(u32, bool, std::net::SocketAddr), String> {
+    let probe = probe_tcp(host, port, deadline, cancel).await?;
+    let tls_ok = try_tls_handshake(probe.stream, sni, remaining(deadline), cancel).await;
+    Ok((probe.ms, tls_ok, probe.winner))
 }
 
 /// Best-effort TLS handshake to `host` over an established stream. Never panics; returns whether

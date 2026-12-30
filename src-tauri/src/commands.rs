@@ -22,6 +22,9 @@ pub struct ScanRequest {
     pub timeout_ms: u64,
     #[serde(default)]
     pub deep: bool,
+    /// Explicit consent to scan the whole list, lifting T11 safety caps.
+    #[serde(default)]
+    pub full_scan: bool,
     /// Optional label for where these bridges came from (e.g. a source URL or "manual").
     #[serde(default)]
     pub source: Option<String>,
@@ -40,13 +43,15 @@ pub async fn start_scan(
         workers: request.workers,
         timeout: Duration::from_millis(request.timeout_ms),
         deep: request.deep,
+        full_scan_consent: request.full_scan,
+        ..ScanOptions::default()
     };
     let started_unix = unix_now();
     let source = request.source.unwrap_or_else(|| "manual".to_string());
     let deep = request.deep;
 
     let cancel = CancellationToken::new();
-    state.begin(cancel.clone());
+    let run_id = state.begin(cancel.clone());
 
     let (tx, mut rx) = mpsc::channel::<ScanResult>(64);
     let emitter = app.clone();
@@ -58,7 +63,7 @@ pub async fn start_scan(
 
     let results = scan_bridges(bridges, options, tx, cancel).await;
     let _ = forward.await;
-    state.finish();
+    state.finish(run_id);
 
     // Persist the run (best-effort; never fail the scan because storage hiccuped).
     if !results.is_empty() {
@@ -257,6 +262,14 @@ pub fn deep_status() -> DeepStatus {
 /// Windows, and works on Android.
 #[tauri::command]
 pub fn open_external(app: AppHandle, target: String) -> Result<(), String> {
+    // D20: only ever hand https URLs to the OS handler — never file:, custom
+    // schemes, or control-character smuggling from bridge/source data.
+    let valid = target.starts_with("https://")
+        && target.len() > "https://".len()
+        && !target.chars().any(|c| c.is_control() || c.is_whitespace());
+    if !valid {
+        return Err("refusing to open non-https URL".to_string());
+    }
     app.opener()
         .open_url(target, None::<&str>)
         .map_err(|e| e.to_string())

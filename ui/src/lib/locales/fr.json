@@ -31,6 +31,8 @@
     "timeout": "Délai d'attente (ms)",
     "deepVerify": "Vérification approfondie (obfs4)",
     "deepVerifyHint": "Lancer le vrai client obfs4 pour confirmer un véritable handshake (bureau ; nécessite le binaire PT ou Tor Browser)",
+    "fullScan": "Analyse complète (je comprends le risque)",
+    "fullScanHint": "Analyser de nombreux ponts est visible par votre fournisseur réseau. Par défaut, BridgeHop teste au plus 12 ponts, 2 à la fois, et s’arrête après 3 ponts fonctionnels. N’activez l’analyse complète que si vous acceptez de sonder toute la liste.",
     "scanBtn": "Analyser",
     "stopBtn": "Arrêter",
     "cat": {
@@ -79,13 +81,20 @@
       "desktopSave": "L'enregistrement de fichiers n'est disponible que dans l'application de bureau.",
       "loaded": "{count} ponts chargés depuis {source}{cached}",
       "cachedSuffix": " (en cache, réseau indisponible)",
+      "cacheAge": " (en cache, vieux de {hours} h)",
       "saved": "{count} ponts fonctionnels enregistrés dans {path}",
       "imported": "{count} ponts importés depuis le fichier",
       "importEmpty": "Aucun pont trouvé dans ce fichier.",
       "desktopImport": "L'importation de fichiers n'est disponible que dans l'application de bureau.",
       "copiedLine": "Ligne de pont copiée dans le presse-papiers",
       "noneToExport": "Aucun pont fonctionnel à exporter."
-    }
+    },
+    "clearLines": "Effacer",
+    "bridgePlaceholder": "Collez les lignes de ponts ici, une par ligne. Exemples :\n1.1.1.1:443 0123456789ABCDEF0123456789ABCDEF01234567\nobfs4 192.95.36.142:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=qUVQ0srL1JI/vO6V6m/24odNwesD iat-mode=1",
+    "copyWorking": "Copier les ponts fonctionnels ({count})",
+    "copiedAll": "Copié !",
+    "shareWorking": "Partager / Enregistrer",
+    "capabilityNote": "Accessible ne signifie pas vérifié : dans cette version, seule la vérification approfondie obfs4 prouve un vrai handshake ; la vérification Tor complète (bootstrap + données) n’est pas encore incluse."
   },
   "library": {
     "title": "Bibliothèque",
@@ -98,7 +107,16 @@
       "probes": "Sondages",
       "avg": "Moy.",
       "lastSeen": "Vu pour la dernière fois"
-    }
+    },
+    "clear": "Vider la bibliothèque",
+    "clearConfirm": "Confirmer le vidage ?",
+    "delete": "Supprimer",
+    "deleteConfirm": "Confirmer ?",
+    "allTransports": "Tous les transports",
+    "uptimeAny": "Disponibilité quelconque",
+    "copyAll": "Copier {count}",
+    "copiedAll": "Copié !",
+    "noMatch": "Aucun pont ne correspond aux filtres."
   },
   "history": {
     "title": "Historique",
@@ -119,7 +137,14 @@
     "appearance": "Apparence",
     "appearanceNote": "Choisissez entre le thème clair et le thème sombre.",
     "language": "Langue",
-    "languageNote": "Choisissez la langue d'affichage. Les langues qui s'écrivent de droite à gauche sont mises en page en conséquence."
+    "languageNote": "Choisissez la langue d'affichage. Les langues qui s'écrivent de droite à gauche sont mises en page en conséquence.",
+    "updates": "Mises à jour",
+    "updatesNote": "Vérifier sur GitHub les nouvelles versions au lancement et vous prévenir quand une est disponible.",
+    "autoUpdate": "Vérifier automatiquement les mises à jour",
+    "checkNow": "Vérifier maintenant",
+    "upToDate": "Vous utilisez la dernière version.",
+    "updateAvailable": "La version {version} est disponible.",
+    "checkFailed": "Impossible de vérifier les mises à jour. Réessayez plus tard."
   },
   "about": {
     "title": "À propos",
@@ -146,6 +171,13 @@
     "viewReleases": "Voir les versions sur GitHub",
     "license": "Licence",
     "licenseNote": "BridgeHop est un logiciel libre, sous licence GNU General Public License v3.0 ou ultérieure.",
-    "readLicense": "Lire la licence"
+    "readLicense": "Lire la licence",
+    "viewOnGithub": "Voir sur GitHub"
+  },
+  "update": {
+    "title": "BridgeHop {version} est disponible",
+    "body": "Une version plus récente est disponible. Ouvrez la page de téléchargement pour l’obtenir.",
+    "download": "Mettre à jour",
+    "later": "Plus tard"
   }
 }

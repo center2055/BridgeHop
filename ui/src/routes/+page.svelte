@@ -10,11 +10,13 @@
     saveTextFile,
     importBridgesFile,
     deepStatus,
+    qrSvg,
     slipnetUri,
     openExternal,
     openPtDir,
     inTauri,
     isMobile,
+    isWorking,
     SOURCE_TRANSPORTS,
     CATEGORIES,
     type ScanResult,
@@ -39,9 +41,11 @@
   const saved = loadSaved();
 
   let linesText = $state(saved?.linesText ?? '');
-  let workers = $state(16);
+  // T11 safety caps: 2 concurrent by default; full scan needs consent below.
+  let workers = $state(2);
   let timeoutMs = $state(3000);
   let deepVerify = $state(false);
+  let fullScan = $state(false);
   let scanning = $state(false);
   let results = $state<ScanResult[]>(saved?.results ?? []);
   let error = $state<string | null>(null);
@@ -62,10 +66,12 @@
   const summary = $derived.by(() => {
     const s = { total: results.length, working: 0, reachable: 0, slow: 0, fronted: 0, unreachable: 0, unparsed: 0 };
     for (const r of results) {
+      // D3: working is the typed verdict; a failed deep check never counts.
+      if (isWorking(r)) s.working++;
       switch (r.reachability) {
-        case 'reachable': s.reachable++; s.working++; break;
-        case 'slow': s.slow++; s.working++; break;
-        case 'fronted': s.fronted++; s.working++; break;
+        case 'reachable': s.reachable++; break;
+        case 'slow': s.slow++; break;
+        case 'fronted': s.fronted++; break;
         case 'unreachable': s.unreachable++; break;
         default: s.unparsed++;
       }
@@ -73,12 +79,29 @@
     return s;
   });
 
+  // D17: batch progress events. Appending per event re-rendered the table
+  // and rewrote sessionStorage for every bridge (1000 bridges = 1000
+  // renders); buffering and flushing every 100 ms caps that at ~10/s
+  // regardless of scan size.
+  let pendingResults: ScanResult[] = [];
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  function queueResult(r: ScanResult) {
+    pendingResults.push(r);
+    if (flushTimer === null) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        if (pendingResults.length > 0) {
+          results = [...results, ...pendingResults];
+          pendingResults = [];
+        }
+      }, 100);
+    }
+  }
+
   onMount(async () => {
     if (!inTauri()) return;
     try {
-      unlisten = await onScanProgress((r) => {
-        results = [...results, r];
-      });
+      unlisten = await onScanProgress(queueResult);
     } catch (e) {
       error = String(e);
     }
@@ -114,7 +137,7 @@
     results = [];
     scanning = true;
     try {
-      await startScan({ lines, workers, timeoutMs, deep: deepVerify, source: loadedSource ?? 'manual' });
+      await startScan({ lines, workers, timeoutMs, deep: deepVerify, fullScan, source: loadedSource ?? 'manual' });
     } catch (e) {
       error = String(e);
     } finally {
@@ -147,7 +170,12 @@
       });
       linesText = result.lines.join('\n');
       loadedSource = result.source;
-      const cached = result.stale ? t('scan.msg.cachedSuffix') : '';
+      // D16: cached lists always show their age; stale ones say so.
+      let cached = '';
+      if (result.from_cache) {
+        const hours = Math.round((result.cache_age_secs ?? 0) / 3600);
+        cached = t('scan.msg.cacheAge', { hours }) + (result.stale ? t('scan.msg.cachedSuffix') : '');
+      }
       sourceInfo = t('scan.msg.loaded', { count: result.lines.length, source: result.source, cached });
     } catch (e) {
       error = String(e);
@@ -157,7 +185,7 @@
   }
 
   function workingRaws(): string[] {
-    return results.filter((r) => r.reachability !== 'unreachable' && r.reachability !== 'unparsed').map((r) => r.raw);
+    return results.filter(isWorking).map((r) => r.raw);
   }
 
   async function exportFile(format: ExportFormat) {
@@ -216,6 +244,20 @@
     try {
       await navigator.clipboard.writeText(raw);
       sourceInfo = t('scan.msg.copiedLine');
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  // D19: QR export, wired into Scan (and Library) via the existing backend.
+  let qrSvgText = $state<string | null>(null);
+  async function showQr(raw: string) {
+    if (!inTauri()) {
+      error = t('scan.msg.desktopQr');
+      return;
+    }
+    try {
+      qrSvgText = await qrSvg(raw);
     } catch (e) {
       error = String(e);
     }
@@ -319,6 +361,7 @@
   <div>
     <h1>{t('scan.title')}</h1>
     <p>{t('scan.subtitle')}</p>
+    <p class="capability-note">{t('scan.capabilityNote')}</p>
   </div>
 </header>
 
@@ -388,6 +431,12 @@
         <label class="checkbox deep-toggle" title={t('scan.deepVerifyHint')}>
           <input type="checkbox" checked={deepVerify} onchange={(e) => toggleDeep(e.currentTarget.checked)} /> {t('scan.deepVerify')}
         </label>
+      {/if}
+      <label class="checkbox" title={t('scan.fullScanHint')}>
+        <input type="checkbox" bind:checked={fullScan} /> {t('scan.fullScan')}
+      </label>
+      {#if !fullScan}
+        <p class="safety-hint">{t('scan.fullScanHint')}</p>
       {/if}
       <div class="actions">
         {#if scanning}
@@ -471,6 +520,9 @@
                 <button class="copy-btn" title="Copy as SlipNet config" onclick={() => copySlipnet(r.raw)}>
                   SlipNet
                 </button>
+                <button class="copy-btn" title={t('scan.rowQrTitle')} onclick={() => showQr(r.raw)}>
+                  QR
+                </button>
               </div>
             </td>
           </tr>
@@ -483,6 +535,19 @@
     <Icon name="scan" size={26} />
     <p>{t('scan.emptyHint')}</p>
   </section>
+{/if}
+
+{#if qrSvgText}
+  <div class="qr-overlay">
+    <div class="deep-modal qr-modal">
+      <h2>{t('scan.rowQrTitle')}</h2>
+      <!-- SVG generated by our own Rust backend from the bridge line. -->
+      <div class="qr-svg">{@html qrSvgText}</div>
+      <div class="deep-actions">
+        <button class="btn btn-primary" onclick={() => (qrSvgText = null)}>{t('common.close')}</button>
+      </div>
+    </div>
+  </div>
 {/if}
 
 {#if deepModalOpen}
@@ -505,6 +570,7 @@
   onkeydown={(e) => {
     if (e.key === 'Escape') {
       deepModalOpen = false;
+      qrSvgText = null;
     }
   }} />
 
@@ -553,6 +619,12 @@
     color: var(--text-subtle);
     margin-left: auto;
     align-self: center;
+  }
+  .safety-hint {
+    font-size: 12px;
+    color: var(--text-subtle);
+    margin: 4px 0 0;
+    line-height: 1.5;
   }
   .controls-grid {
     display: grid;
@@ -745,6 +817,18 @@
     display: grid;
     place-items: center;
     z-index: 50;
+  }
+  .qr-svg {
+    display: grid;
+    place-items: center;
+    background: #fff;
+    border-radius: var(--radius);
+    padding: 12px;
+    margin: 12px 0;
+  }
+  .qr-svg :global(svg) {
+    width: 240px;
+    height: 240px;
   }
   .deep-modal {
     background: var(--surface);

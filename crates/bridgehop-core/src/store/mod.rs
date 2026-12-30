@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS scan_run (
     slow             INTEGER NOT NULL,
     fronted          INTEGER NOT NULL,
     unreachable      INTEGER NOT NULL,
-    unparsed         INTEGER NOT NULL
+    unparsed         INTEGER NOT NULL,
+    cancelled        INTEGER NOT NULL DEFAULT 0,
+    unsupported      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS scan_result (
@@ -87,6 +89,10 @@ pub struct RunSummary {
     pub fronted: u32,
     pub unreachable: u32,
     pub unparsed: u32,
+    #[serde(default)]
+    pub cancelled: u32,
+    #[serde(default)]
+    pub unsupported: u32,
 }
 
 /// Aggregated reliability for a single bridge across all recorded scans.
@@ -97,8 +103,14 @@ pub struct Reliability {
     pub transport: String,
     pub country: Option<String>,
     pub asn: Option<u32>,
-    /// Fraction of probes that were working (0.0..=1.0).
+    /// Observed success rate: successes / eligible probes (0.0..=1.0).
+    /// Named `uptime` for wire compatibility; it is not uptime.
     pub uptime: f64,
+    /// Wilson score lower bound (z = 1.96) of the success rate; ranking key.
+    #[serde(default)]
+    pub wilson_lower: f64,
+    #[serde(default)]
+    pub successes: u32,
     pub probes: u32,
     pub avg_ms: Option<f64>,
     pub last_unix: u64,
@@ -119,14 +131,39 @@ impl Store {
     /// Open (and migrate) the database at a specific path.
     pub fn open_at(path: impl AsRef<std::path::Path>) -> Result<Store> {
         let conn = Connection::open(path)?;
-        conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn })
+        Self::init(conn)
     }
 
     /// Open an in-memory database (used in tests).
     pub fn open_in_memory() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    /// Apply pragmas, schema and additive migrations (D11). Migrations only
+    /// ever add columns/tables — user data is never dropped.
+    fn init(conn: Connection) -> Result<Store> {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; \
+             PRAGMA journal_mode = WAL; \
+             PRAGMA busy_timeout = 5000; \
+             PRAGMA synchronous = NORMAL;",
+        )?;
         conn.execute_batch(SCHEMA)?;
+        // v1 -> v2: cancelled/unsupported run tallies.
+        let mut stmt = conn.prepare("PRAGMA table_info(scan_run)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for column in ["cancelled", "unsupported"] {
+            if !columns.iter().any(|c| c == column) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE scan_run ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+                ))?;
+            }
+        }
+        conn.execute_batch("PRAGMA user_version = 2;")?;
         Ok(Store { conn })
     }
 
@@ -145,6 +182,8 @@ impl Store {
         let mut fronted = 0u32;
         let mut unreachable = 0u32;
         let mut unparsed = 0u32;
+        let mut cancelled = 0u32;
+        let mut unsupported = 0u32;
         for r in results {
             use crate::model::Reachability::*;
             match r.reachability {
@@ -153,14 +192,16 @@ impl Store {
                 Fronted => fronted += 1,
                 Unreachable => unreachable += 1,
                 Unparsed => unparsed += 1,
+                Cancelled => cancelled += 1,
+                Unsupported => unsupported += 1,
             }
         }
 
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO scan_run \
-             (started_unix, finished_unix, source, transport_filter, deep, total, reachable, slow, fronted, unreachable, unparsed) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (started_unix, finished_unix, source, transport_filter, deep, total, reachable, slow, fronted, unreachable, unparsed, cancelled, unsupported) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 meta.started_unix,
                 now,
@@ -172,7 +213,9 @@ impl Store {
                 slow,
                 fronted,
                 unreachable,
-                unparsed
+                unparsed,
+                cancelled,
+                unsupported
             ],
         )?;
         let run_id = tx.last_insert_rowid();
@@ -196,10 +239,11 @@ impl Store {
             )?;
 
             for r in results {
-                // Only working bridges are saved to the Library (OnionHop-style): unreachable and
-                // unparsed bridges aren't persisted, so they don't clutter it. The run tally above
-                // still counts them, so History reflects the full scan.
-                if !r.is_working() {
+                // D1: store every eligible probe, success *and* failure, or the
+                // reliability rate is always 100%. Cancelled/unsupported/unparsed
+                // results are not evidence and are excluded from statistics (D13);
+                // the Library query below only lists bridges with a real success.
+                if !r.reachability.is_statistical_evidence() {
                     continue;
                 }
                 let parsed = parse_bridge_line(&r.raw);
@@ -255,7 +299,7 @@ impl Store {
     pub fn list_runs(&self, limit: usize) -> Result<Vec<RunSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, started_unix, finished_unix, source, transport_filter, deep, \
-             total, reachable, slow, fronted, unreachable, unparsed \
+             total, reachable, slow, fronted, unreachable, unparsed, cancelled, unsupported \
              FROM scan_run ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |row| {
@@ -272,6 +316,8 @@ impl Store {
                 fronted: row.get::<_, i64>(9)? as u32,
                 unreachable: row.get::<_, i64>(10)? as u32,
                 unparsed: row.get::<_, i64>(11)? as u32,
+                cancelled: row.get::<_, i64>(12)? as u32,
+                unsupported: row.get::<_, i64>(13)? as u32,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -286,32 +332,73 @@ impl Store {
         Ok(())
     }
 
-    /// Per-bridge reliability leaderboard, best uptime (then lowest latency) first.
+    /// Per-bridge reliability leaderboard (the Library), ranked by Wilson lower
+    /// bound then lowest latency. Only bridges with at least one real success
+    /// are listed; the rate itself counts every eligible probe (D1). A probe
+    /// whose deep check failed is a failure, not a success (D3).
     pub fn reliability(&self, limit: usize) -> Result<Vec<Reliability>> {
-        let mut stmt = self.conn.prepare(
+        // Success = S1 pass and (no deep check or deep check passed).
+        const SUCCESS: &str = "(r.reachability IN ('reachable','slow','fronted') \
+                               AND (r.deep_ok IS NULL OR r.deep_ok = 1))";
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT b.id, b.raw, b.transport, b.country, b.asn, \
-             AVG(CASE WHEN r.reachability IN ('reachable','slow','fronted') THEN 1.0 ELSE 0.0 END) AS uptime, \
+             SUM(CASE WHEN {SUCCESS} THEN 1 ELSE 0 END) AS successes, \
              COUNT(*) AS probes, AVG(r.ping_ms) AS avg_ms, MAX(r.ts_unix) AS last_unix \
              FROM scan_result r JOIN bridge b ON b.id = r.bridge_id \
              GROUP BY r.bridge_id \
-             ORDER BY uptime DESC, avg_ms ASC \
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map([limit as i64], |row| {
+             HAVING successes > 0"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            let successes = row.get::<_, i64>(5)? as u32;
+            let probes = row.get::<_, i64>(6)? as u32;
             Ok(Reliability {
                 bridge_id: row.get(0)?,
                 raw: row.get(1)?,
                 transport: row.get(2)?,
                 country: row.get(3)?,
                 asn: row.get::<_, Option<i64>>(4)?.map(|v| v as u32),
-                uptime: row.get(5)?,
-                probes: row.get::<_, i64>(6)? as u32,
+                uptime: if probes > 0 {
+                    f64::from(successes) / f64::from(probes)
+                } else {
+                    0.0
+                },
+                wilson_lower: wilson_lower_bound(successes, probes),
+                successes,
+                probes,
                 avg_ms: row.get(7)?,
                 last_unix: row.get::<_, i64>(8)? as u64,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        out.sort_by(|a, b| {
+            b.wilson_lower
+                .partial_cmp(&a.wilson_lower)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    a.avg_ms
+                        .unwrap_or(f64::INFINITY)
+                        .partial_cmp(&b.avg_ms.unwrap_or(f64::INFINITY))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        out.truncate(limit);
+        Ok(out)
     }
+}
+
+/// Wilson score lower bound for a binomial proportion (z = 1.96, ~95%).
+/// 1/1 ≈ 0.207, 98/100 ≈ 0.930: small samples are not over-trusted.
+pub fn wilson_lower_bound(successes: u32, probes: u32) -> f64 {
+    if probes == 0 {
+        return 0.0;
+    }
+    let n = f64::from(probes);
+    let p = f64::from(successes) / n;
+    let z = 1.96_f64;
+    let denom = 1.0 + z * z / n;
+    let centre = p + z * z / (2.0 * n);
+    let margin = z * ((p * (1.0 - p) + z * z / (4.0 * n)) / n).sqrt();
+    ((centre - margin) / denom).clamp(0.0, 1.0)
 }
 
 fn now_unix() -> u64 {
@@ -404,6 +491,85 @@ mod tests {
         assert_eq!(rel[0].probes, 2);
         assert!((rel[0].uptime - 1.0).abs() < 1e-9);
         assert_eq!(rel[0].avg_ms, Some(200.0));
+    }
+
+    #[test]
+    fn reliability_counts_failures() {
+        // D1 regression: 1 success of 4 eligible probes = 25%, never 100%.
+        let mut store = Store::open_in_memory().unwrap();
+        let meta = RunMeta {
+            started_unix: 1,
+            source: "manual".to_string(),
+            transport_filter: "all".to_string(),
+            deep: false,
+        };
+        store
+            .record_run(&meta, &[sample(Reachability::Reachable, Some(100))])
+            .unwrap();
+        for _ in 0..3 {
+            store
+                .record_run(&meta, &[sample(Reachability::Unreachable, None)])
+                .unwrap();
+        }
+        let rel = store.reliability(10).unwrap();
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].probes, 4);
+        assert_eq!(rel[0].successes, 1);
+        assert!((rel[0].uptime - 0.25).abs() < 1e-9);
+
+        // 2 of 3 = 66.67%.
+        let mut store = Store::open_in_memory().unwrap();
+        for r in [
+            Reachability::Reachable,
+            Reachability::Slow,
+            Reachability::Unreachable,
+        ] {
+            store.record_run(&meta, &[sample(r, Some(100))]).unwrap();
+        }
+        let rel = store.reliability(10).unwrap();
+        assert!((rel[0].uptime - 2.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wilson_lower_bound_matches_spec_examples() {
+        assert!((wilson_lower_bound(1, 1) - 0.207).abs() < 0.001);
+        assert!((wilson_lower_bound(98, 100) - 0.930).abs() < 0.001);
+        assert_eq!(wilson_lower_bound(0, 0), 0.0);
+    }
+
+    #[test]
+    fn cancelled_and_deep_failed_are_not_successes() {
+        // D13: cancelled probes are excluded from statistics entirely.
+        // D3: a deep-failed probe is a failure, so with no real success the
+        // bridge does not enter the Library.
+        let mut store = Store::open_in_memory().unwrap();
+        let meta = RunMeta {
+            started_unix: 1,
+            source: "manual".to_string(),
+            transport_filter: "all".to_string(),
+            deep: true,
+        };
+        let mut deep_failed = sample(Reachability::Reachable, Some(100));
+        deep_failed.deep = Some(crate::model::DeepResult {
+            ok: false,
+            method: "obfs4".into(),
+            socks_ms: None,
+            detail: "handshake failed".into(),
+        });
+        store
+            .record_run(
+                &meta,
+                &[
+                    deep_failed,
+                    sample(Reachability::Cancelled, None),
+                    sample(Reachability::Unsupported, None),
+                ],
+            )
+            .unwrap();
+        assert!(store.reliability(10).unwrap().is_empty());
+        let run = &store.list_runs(10).unwrap()[0];
+        assert_eq!(run.cancelled, 1);
+        assert_eq!(run.unsupported, 1);
     }
 
     #[test]

@@ -33,6 +33,24 @@ enum Command {
     History(HistoryArgs),
     /// Convert/export bridge lines (plain, torrc, JSON, or a QR code).
     Export(ExportArgs),
+    /// Show the transport capability matrix: what each stage (S0–S5) can
+    /// actually prove in this build (D25). Nothing here claims VERIFIED.
+    Capabilities(CapabilitiesArgs),
+}
+
+#[derive(Args)]
+struct CapabilitiesArgs {
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = CapabilitiesFormat::Table)]
+    format: CapabilitiesFormat,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum CapabilitiesFormat {
+    Table,
+    Json,
+    /// Markdown matrix (generates docs/TRANSPORT-SUPPORT.md body).
+    Markdown,
 }
 
 #[derive(Args)]
@@ -89,12 +107,25 @@ struct ScanArgs {
     /// Fetch the IPv6 list (used with --source).
     #[arg(long)]
     ipv6: bool,
-    /// Maximum concurrent probes (1-64).
-    #[arg(short, long, default_value_t = 16)]
+    /// Maximum concurrent probes (1-64). Default 2 (safety cap, spec T11).
+    #[arg(short, long, default_value_t = 2)]
     workers: usize,
     /// Per-probe timeout in milliseconds.
     #[arg(short, long, default_value_t = 3000)]
     timeout: u64,
+    /// Probe at most this many candidates (safety cap; 0 = no cap, needs --full-scan consent to exceed the default 12 in spirit).
+    #[arg(long, default_value_t = 12)]
+    max_candidates: usize,
+    /// Stop after this many working bridges (safety cap).
+    #[arg(long, default_value_t = 3)]
+    stop_after: usize,
+    /// Random start jitter per probe, milliseconds (safety cap).
+    #[arg(long, default_value_t = 250)]
+    jitter_ms: u64,
+    /// Consent to scan the whole list: lifts the candidate/stop-after safety
+    /// caps. Scanning many bridges is visible to your network provider.
+    #[arg(long)]
+    full_scan: bool,
     /// Deep-verify working bridges by launching the real pluggable-transport client (obfs4).
     #[arg(long)]
     deep: bool,
@@ -163,6 +194,7 @@ async fn main() -> ExitCode {
         Command::Sources(args) => run_sources(args).await,
         Command::History(args) => run_history(args),
         Command::Export(args) => run_export(args).await,
+        Command::Capabilities(args) => run_capabilities(args),
     };
     match ok {
         Ok(true) => ExitCode::SUCCESS,
@@ -198,10 +230,22 @@ async fn run_scan(args: ScanArgs) -> io::Result<bool> {
     }
     let total = bridges.len();
 
+    if total > 12 && !args.full_scan {
+        eprintln!(
+            "safety cap: probing at most {} of {total} bridges, {} at a time, \
+             stopping after {} working. Scanning a whole list is visible to your \
+             network provider; pass --full-scan only if you accept that.",
+            args.max_candidates, args.workers, args.stop_after
+        );
+    }
     let options = ScanOptions {
         workers: args.workers,
         timeout: Duration::from_millis(args.timeout),
         deep: args.deep,
+        max_candidates: (args.max_candidates > 0).then_some(args.max_candidates),
+        stop_after_successes: (args.stop_after > 0).then_some(args.stop_after),
+        jitter: Duration::from_millis(args.jitter_ms),
+        full_scan_consent: args.full_scan,
     };
     let started_unix = unix_now();
     let source = args.source.clone().unwrap_or_else(|| "manual".to_string());
@@ -289,7 +333,17 @@ async fn run_sources(args: SourcesArgs) -> io::Result<bool> {
                     println!("{json}");
                 }
             }
-            eprintln!("{} bridge(s) from {}", result.lines.len(), result.source);
+            match result.cache_age_secs {
+                // D16: cached lists are labelled with their age.
+                Some(age) => eprintln!(
+                    "{} bridge(s) from {} (cached, {}h old{})",
+                    result.lines.len(),
+                    result.source,
+                    age / 3600,
+                    if result.stale { ", stale" } else { "" }
+                ),
+                None => eprintln!("{} bridge(s) from {}", result.lines.len(), result.source),
+            }
             Ok(!result.lines.is_empty())
         }
         Err(err) => {
@@ -367,6 +421,58 @@ async fn run_export(args: ExportArgs) -> io::Result<bool> {
     Ok(true)
 }
 
+fn run_capabilities(args: CapabilitiesArgs) -> io::Result<bool> {
+    use bridgehop_core::capability::{matrix_markdown, registry, Stage};
+    match args.format {
+        CapabilitiesFormat::Markdown => print!("{}", matrix_markdown()),
+        CapabilitiesFormat::Json => {
+            let rows: Vec<_> = registry()
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "transport": r.transport,
+                        "s1_probe": r.s1_probe,
+                        "stages": Stage::ALL.iter().map(|s| {
+                            serde_json::json!({"stage": s.code(), "support": r.support(*s)})
+                        }).collect::<Vec<_>>(),
+                        "highest_verdict": r.highest_stage().verdict_label(),
+                        "proof": r.proof,
+                        "notes": r.notes,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rows).unwrap_or_default()
+            );
+        }
+        CapabilitiesFormat::Table => {
+            println!(
+                "{:<14} {:<4} {:<9} {:<9} {:<5} {:<6} {:<5} {:<5}  HIGHEST VERDICT",
+                "TRANSPORT", "S0", "S1", "S2", "S2L", "S3", "S4", "S5"
+            );
+            for r in registry() {
+                println!(
+                    "{:<14} {:<4} {:<9} {:<9} {:<5} {:<6} {:<5} {:<5}  {}",
+                    r.transport,
+                    r.support(Stage::Parse).mark(),
+                    r.support(Stage::Reachability).mark(),
+                    r.support(Stage::Handshake).mark(),
+                    r.support(Stage::Link).mark(),
+                    r.support(Stage::Bootstrap).mark(),
+                    r.support(Stage::Data).mark(),
+                    r.support(Stage::Stable).mark(),
+                    r.highest_stage().verdict_label(),
+                );
+            }
+            eprintln!(
+                "note: S1 REACHABLE is not verification; S2L-S5 need the isolated-Tor engine (not in this build)."
+            );
+        }
+    }
+    Ok(true)
+}
+
 fn run_history(args: HistoryArgs) -> io::Result<bool> {
     let store = match Store::open() {
         Ok(store) => store,
@@ -403,7 +509,8 @@ fn run_history(args: HistoryArgs) -> io::Result<bool> {
                 r.uptime * 100.0,
                 r.probes,
                 avg,
-                truncate(&r.raw, 60)
+                // T14: history is a diagnostic view, not an export.
+                truncate(&bridgehop_core::redact::redact_bridge_line(&r.raw), 60)
             );
         }
         return Ok(true);
@@ -506,6 +613,8 @@ fn status_label(reachability: Reachability) -> &'static str {
         Reachability::Unreachable => "DOWN",
         Reachability::Unparsed => "SKIP",
         Reachability::Fronted => "FRONT",
+        Reachability::Cancelled => "CANCELLED",
+        Reachability::Unsupported => "UNSUPPORTED",
     }
 }
 
@@ -515,6 +624,8 @@ fn print_summary(results: &[ScanResult], total: usize) {
     let mut fronted = 0;
     let mut unreachable = 0;
     let mut unparsed = 0;
+    let mut cancelled = 0;
+    let mut unsupported = 0;
     for result in results {
         match result.reachability {
             Reachability::Reachable => reachable += 1,
@@ -522,11 +633,16 @@ fn print_summary(results: &[ScanResult], total: usize) {
             Reachability::Fronted => fronted += 1,
             Reachability::Unreachable => unreachable += 1,
             Reachability::Unparsed => unparsed += 1,
+            Reachability::Cancelled => cancelled += 1,
+            Reachability::Unsupported => unsupported += 1,
         }
     }
-    let working = reachable + slow + fronted;
+    // D3: "working" is the typed verdict — a failed deep check is not working
+    // even when the S1 probe passed.
+    let working = results.iter().filter(|r| r.is_working()).count();
     eprintln!(
         "\n{total} scanned — {working} working ({reachable} reachable, {slow} slow, \
-         {fronted} fronted), {unreachable} unreachable, {unparsed} skipped"
+         {fronted} fronted), {unreachable} unreachable, {unparsed} skipped, \
+         {cancelled} cancelled, {unsupported} unsupported"
     );
 }

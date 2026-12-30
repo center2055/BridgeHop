@@ -45,12 +45,11 @@ async fn handshake(
         .await
         .map_err(|e| format!("connect proxy: {e}"))?;
 
-    // Method negotiation.
+    // Method negotiation. When PT arguments must be delivered (auth present),
+    // offer *only* username/password: accepting no-auth would silently drop
+    // the arguments and could fake a handshake (spec T13/D8).
     if auth.is_some() {
-        stream
-            .write_all(&[0x05, 0x02, 0x00, 0x02])
-            .await
-            .map_err(io)?;
+        stream.write_all(&[0x05, 0x01, 0x02]).await.map_err(io)?;
     } else {
         stream.write_all(&[0x05, 0x01, 0x00]).await.map_err(io)?;
     }
@@ -60,6 +59,9 @@ async fn handshake(
         return Err("not a SOCKS5 proxy".to_string());
     }
     match selection[1] {
+        0x00 if auth.is_some() => {
+            return Err("SOCKS proxy chose no-auth but PT arguments are required".to_string());
+        }
         0x00 => {}
         0x02 => {
             let (user, pass) = auth.ok_or("proxy requested auth but none was provided")?;
@@ -72,7 +74,7 @@ async fn handshake(
             stream.write_all(&msg).await.map_err(io)?;
             let mut resp = [0u8; 2];
             stream.read_exact(&mut resp).await.map_err(io)?;
-            if resp[1] != 0x00 {
+            if resp[0] != 0x01 || resp[1] != 0x00 {
                 return Err("SOCKS authentication rejected".to_string());
             }
         }
@@ -193,6 +195,25 @@ mod tests {
             .await
             .unwrap();
         let _ = ms;
+    }
+
+    #[tokio::test]
+    async fn no_auth_selection_is_rejected_when_args_required() {
+        // T13/D8 regression: PT args ride in username/password; a proxy that
+        // picks no-auth would drop them, so the handshake must fail.
+        let proxy = mock_server(false).await;
+        let cancel = CancellationToken::new();
+        let err = socks5_connect(
+            proxy,
+            "1.2.3.4",
+            443,
+            Some(("cert=abc;iat-mode=0", "x")),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no-auth"), "{err}");
     }
 
     #[tokio::test]

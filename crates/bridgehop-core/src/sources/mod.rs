@@ -88,8 +88,32 @@ impl Default for Selection {
 pub struct FetchResult {
     pub lines: Vec<String>,
     pub source: String,
+    /// True when served from cache past its freshness TTL (D16).
     #[serde(default)]
     pub stale: bool,
+    /// True when these lines came from the on-disk cache, fresh or stale.
+    #[serde(default)]
+    pub from_cache: bool,
+    /// When the lines were fetched (Unix seconds), if known.
+    #[serde(default)]
+    pub fetched_unix: Option<u64>,
+    /// Age of cached lines in seconds when served from cache (D16: always
+    /// shown, never silently presented as current).
+    #[serde(default)]
+    pub cache_age_secs: Option<u64>,
+}
+
+impl FetchResult {
+    fn fresh(lines: Vec<String>, source: String) -> Self {
+        Self {
+            lines,
+            source,
+            stale: false,
+            from_cache: false,
+            fetched_unix: Some(cache::now_unix()),
+            cache_age_secs: None,
+        }
+    }
 }
 
 /// Build a shared HTTP client (rustls, sensible timeout, BridgeHop user agent).
@@ -120,11 +144,10 @@ pub async fn fetch(selection: &Selection, client: &reqwest::Client) -> Result<Fe
     // Transports the collector does not host use built-in defaults.
     if !COLLECTOR_TRANSPORTS.contains(&transport.as_str()) {
         if let Some(lines) = builtin::built_in(&transport) {
-            return Ok(FetchResult {
-                lines: lines.iter().map(|s| s.to_string()).collect(),
-                source: format!("built-in:{transport}"),
-                stale: false,
-            });
+            return Ok(FetchResult::fresh(
+                lines.iter().map(|s| s.to_string()).collect(),
+                format!("built-in:{transport}"),
+            ));
         }
     }
 
@@ -151,7 +174,26 @@ async fn fetch_collector(
             if !response.status().is_success() {
                 return None;
             }
-            let lines = parse_lines(&response.text().await.ok()?);
+            // D10: never cache an arbitrary HTTP 200. Cap the body size and
+            // keep only lines that parse as valid bridge configurations; a
+            // captive-portal/error page yields no valid lines and loses.
+            if response
+                .content_length()
+                .is_some_and(|len| len > 8 * 1024 * 1024)
+            {
+                return None;
+            }
+            let body = response.text().await.ok()?;
+            if body.len() > 8 * 1024 * 1024 {
+                return None;
+            }
+            let lines: Vec<String> = parse_lines(&body)
+                .into_iter()
+                .filter(|line| {
+                    crate::parse::parse_bridge_line(line)
+                        .is_some_and(|b| b.invalid_reason.is_none())
+                })
+                .collect();
             (!lines.is_empty()).then_some((lines, url))
         });
     }
@@ -159,11 +201,7 @@ async fn fetch_collector(
     while let Some(joined) = set.join_next().await {
         if let Ok(Some((lines, source))) = joined {
             set.abort_all();
-            return Ok(FetchResult {
-                lines,
-                source,
-                stale: false,
-            });
+            return Ok(FetchResult::fresh(lines, source));
         }
     }
     Err(Error::Network(format!(
@@ -199,11 +237,10 @@ async fn fetch_all(
         ));
     }
 
-    Ok(FetchResult {
-        lines: deduped,
-        source: format!("all:{}", sources.join("+")),
-        stale: false,
-    })
+    Ok(FetchResult::fresh(
+        deduped,
+        format!("all:{}", sources.join("+")),
+    ))
 }
 
 /// Fetch with an on-disk cache: a successful fetch refreshes the cache; a failed fetch falls back
@@ -214,16 +251,24 @@ pub async fn fetch_with_cache(
 ) -> Result<FetchResult> {
     let key = cache_key(selection);
     match fetch(selection, client).await {
-        Ok(result) => {
-            cache::put(&key, &result.lines);
+        Ok(mut result) => {
+            result.fetched_unix = Some(cache::put(&key, &result.lines));
             Ok(result)
         }
         Err(err) => match cache::get(&key) {
-            Some(entry) if !entry.lines.is_empty() => Ok(FetchResult {
-                lines: entry.lines,
-                source: format!("cache:{}", selection.transport),
-                stale: true,
-            }),
+            Some(entry) if !entry.lines.is_empty() => {
+                // D16: cached lines are served with their age, and marked
+                // stale once past the freshness TTL — never as current.
+                let now = cache::now_unix();
+                Ok(FetchResult {
+                    lines: entry.lines.clone(),
+                    source: format!("cache:{}", selection.transport),
+                    stale: !entry.is_fresh(now),
+                    from_cache: true,
+                    fetched_unix: Some(entry.updated_unix),
+                    cache_age_secs: Some(entry.age_secs(now)),
+                })
+            }
             _ => Err(err),
         },
     }
@@ -244,7 +289,7 @@ fn cache_key(selection: &Selection) -> String {
     )
 }
 
-/// Split fetched text into trimmed, comment-free, case-insensitively-deduplicated lines.
+/// Split fetched text into trimmed, comment-free, de-duplicated lines.
 pub fn parse_lines(content: &str) -> Vec<String> {
     let lines = content
         .replace("\r\n", "\n")
@@ -255,12 +300,20 @@ pub fn parse_lines(content: &str) -> Vec<String> {
     dedupe_case_insensitive(lines)
 }
 
-/// Order-preserving, case-insensitive de-duplication.
+/// Order-preserving de-duplication by bridge identity (`stable_id`), which
+/// case-normalizes only case-insensitive parts. Lowercasing the whole line
+/// would merge distinct bridges whose base64 `cert=` differs only in case
+/// (D21). Unparseable lines dedupe on their exact text.
 fn dedupe_case_insensitive(lines: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     lines
         .into_iter()
-        .filter(|line| seen.insert(line.to_ascii_lowercase()))
+        .filter(|line| {
+            let key = crate::parse::parse_bridge_line(line)
+                .map(|b| b.id)
+                .unwrap_or_else(|| line.clone());
+            seen.insert(key)
+        })
         .collect()
 }
 

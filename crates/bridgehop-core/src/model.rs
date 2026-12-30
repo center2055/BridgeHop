@@ -125,8 +125,30 @@ pub struct Endpoint {
     pub is_ipv6: bool,
 }
 
-/// A fully parsed bridge line.
+/// One real network target of a fronted bridge, modelled the way the real
+/// clients behave (spec D5, checked against snowflake/meek/lyrebird docs):
+///
+/// - snowflake/meek/conjure: `front=`/`fronts=` is where the client actually
+///   connects (DNS + TCP) and the TLS SNI it sends; the `url=` host is only
+///   the HTTP `Host` header inside the TLS session.
+/// - webtunnel: `addr=` is the TCP endpoint (default: `url=` host:port),
+///   `servername=`/`sni-imitation=` is the TLS SNI (default: `url=` host),
+///   and the `url=` host is the HTTP host.
+/// - dnstt: the `doh=`/`dot=` resolver is the connect host, SNI and HTTP host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontTarget {
+    /// Host the client resolves and dials.
+    pub connect_host: String,
+    pub port: u16,
+    /// TLS Server Name Indication sent in the ClientHello.
+    pub sni: String,
+    /// HTTP `Host` header / authority inside the TLS session.
+    pub http_host: String,
+}
+
+/// A fully parsed bridge line. `Debug` is redacted (T14): logs must never
+/// contain cert/front/url values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bridge {
     /// The original (normalized) bridge line.
     pub raw: String,
@@ -138,6 +160,20 @@ pub struct Bridge {
     pub fingerprint: Option<String>,
     /// For fronted transports, the broker / front host to probe instead of `endpoint`.
     pub front_host: Option<String>,
+    /// Explicit port from `url=`/`doh=`/`dot=` for the front host, if the line carries one.
+    /// `None` means the transport default (443 for HTTPS fronts). Never silently forced.
+    #[serde(default)]
+    pub front_port: Option<u16>,
+    /// Every real target of a fronted bridge in client order (D5): all
+    /// `fronts=` entries, meek `targets=` groups, or the single webtunnel/
+    /// dnstt target. The probe tries each one; a cheap-probe failure on one
+    /// front never eliminates the bridge (T3).
+    #[serde(default)]
+    pub front_targets: Vec<FrontTarget>,
+    /// Why this line is not a valid, testable bridge configuration, if it isn't.
+    /// The line is preserved (raw/params) but must never be probed or counted as working.
+    #[serde(default)]
+    pub invalid_reason: Option<String>,
     /// Remaining `key=value` parameters (cert, iat-mode, url, domain, …).
     pub params: BTreeMap<String, String>,
     /// Stable identifier for dedupe and storage (derived from the normalized line).
@@ -158,6 +194,12 @@ pub enum Reachability {
     Unparsed,
     /// A fronted transport whose broker / front host responded.
     Fronted,
+    /// The probe was cancelled by the user. Never evidence that a bridge is dead;
+    /// excluded from every statistic (spec D13).
+    Cancelled,
+    /// The transport is unknown/obsolete and no real client can test it here.
+    /// Preserved and exportable, never probed as vanilla and never counted dead.
+    Unsupported,
 }
 
 impl Reachability {
@@ -169,16 +211,55 @@ impl Reachability {
             Reachability::Unreachable => "unreachable",
             Reachability::Unparsed => "unparsed",
             Reachability::Fronted => "fronted",
+            Reachability::Cancelled => "cancelled",
+            Reachability::Unsupported => "unsupported",
         }
     }
 
-    /// Whether this outcome counts as a usable bridge.
+    /// Whether this outcome counts as a usable bridge at the reachability level (S1).
+    /// This is *not* verification: see [`Verdict`]. A failed deep check overrides it
+    /// in [`ScanResult::is_working`].
     pub fn is_working(self) -> bool {
         matches!(
             self,
             Reachability::Reachable | Reachability::Slow | Reachability::Fronted
         )
     }
+
+    /// Whether this outcome is eligible evidence for reliability statistics.
+    /// Cancelled, unsupported and unparsed results prove nothing about the bridge.
+    pub fn is_statistical_evidence(self) -> bool {
+        matches!(
+            self,
+            Reachability::Reachable
+                | Reachability::Slow
+                | Reachability::Fronted
+                | Reachability::Unreachable
+        )
+    }
+}
+
+/// Typed verdict computed from evidence, never set by hand (spec §7.1, D3).
+///
+/// Levels are honest about what was actually proven: TCP/TLS reachability is
+/// `Reachable` (S1, *not verified*), a real PT handshake is `HandshakeOk` (S2).
+/// `Verified` (S4, real data through an isolated Tor) is not produced by the
+/// current engine and therefore has no variant yet — it must not be claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// S1 passed; no transport handshake was proven.
+    Reachable,
+    /// S2 passed: a real pluggable-transport handshake succeeded.
+    HandshakeOk,
+    /// A probe ran and failed (including a failed deep check after S1 passed).
+    Failed,
+    /// Invalid configuration; nothing was probed.
+    InvalidConfig,
+    /// No real client for this transport here; nothing was probed.
+    Unsupported,
+    /// Cancelled by the user; no evidence either way.
+    Cancelled,
 }
 
 /// Result of an optional deep (real pluggable-transport handshake) verification.
@@ -200,8 +281,8 @@ pub struct GeoInfo {
     pub as_org: Option<String>,
 }
 
-/// The full result of scanning one bridge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The full result of scanning one bridge. `Debug` is redacted (T14).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanResult {
     pub bridge_id: String,
     pub raw: String,
@@ -216,10 +297,55 @@ pub struct ScanResult {
     pub geo: Option<GeoInfo>,
 }
 
+impl fmt::Debug for Bridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bridge")
+            .field("raw", &crate::redact::redact_bridge_line(&self.raw))
+            .field("transport", &self.transport)
+            .field("id", &self.id)
+            .field("invalid_reason", &self.invalid_reason)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ScanResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScanResult")
+            .field("bridge_id", &self.bridge_id)
+            .field("raw", &crate::redact::redact_bridge_line(&self.raw))
+            .field("transport", &self.transport)
+            .field("reachability", &self.reachability)
+            .field("detail", &crate::redact::redact_text(&self.detail))
+            .finish_non_exhaustive()
+    }
+}
+
 impl ScanResult {
-    /// `true` if the bridge is usable: reachable, slow-but-reachable, or a responding front.
+    /// The typed verdict derived from the evidence in this result (D3).
+    ///
+    /// A failed deep (real PT handshake) check demotes an S1 pass to `Failed`:
+    /// `deep.ok == false` must never count as working anywhere — core, CLI, UI,
+    /// store, export or counts.
+    pub fn verdict(&self) -> Verdict {
+        match self.reachability {
+            Reachability::Cancelled => Verdict::Cancelled,
+            Reachability::Unsupported => Verdict::Unsupported,
+            Reachability::Unparsed => Verdict::InvalidConfig,
+            Reachability::Unreachable => Verdict::Failed,
+            Reachability::Reachable | Reachability::Slow | Reachability::Fronted => {
+                match &self.deep {
+                    Some(d) if d.ok => Verdict::HandshakeOk,
+                    Some(_) => Verdict::Failed,
+                    None => Verdict::Reachable,
+                }
+            }
+        }
+    }
+
+    /// `true` if the bridge may be exported/counted as usable at the level actually
+    /// tested: S1 passed and, if a deep check ran, it passed too.
     pub fn is_working(&self) -> bool {
-        self.reachability.is_working()
+        matches!(self.verdict(), Verdict::Reachable | Verdict::HandshakeOk)
     }
 }
 
@@ -249,6 +375,79 @@ mod tests {
         let t: Transport = "FancyNewPT".parse().unwrap();
         assert_eq!(t, Transport::Unknown("fancynewpt".to_string()));
         assert!(!t.is_known());
+    }
+
+    fn result(reachability: Reachability, deep: Option<DeepResult>) -> ScanResult {
+        ScanResult {
+            bridge_id: "x".into(),
+            raw: "1.2.3.4:443".into(),
+            transport: Transport::Vanilla,
+            probed_host: "1.2.3.4".into(),
+            probed_port: 443,
+            ping_ms: Some(10),
+            reachability,
+            detail: String::new(),
+            deep,
+            geo: None,
+        }
+    }
+
+    #[test]
+    fn deep_failure_is_never_working() {
+        // D3 regression: deep.ok == false must demote an S1 pass everywhere.
+        let failed = result(
+            Reachability::Reachable,
+            Some(DeepResult {
+                ok: false,
+                method: "obfs4".into(),
+                socks_ms: None,
+                detail: "handshake failed".into(),
+            }),
+        );
+        assert_eq!(failed.verdict(), Verdict::Failed);
+        assert!(!failed.is_working());
+
+        let ok = result(
+            Reachability::Fronted,
+            Some(DeepResult {
+                ok: true,
+                method: "obfs4".into(),
+                socks_ms: Some(42),
+                detail: String::new(),
+            }),
+        );
+        assert_eq!(ok.verdict(), Verdict::HandshakeOk);
+        assert!(ok.is_working());
+
+        // S1 alone is Reachable, explicitly not a handshake proof.
+        assert_eq!(
+            result(Reachability::Slow, None).verdict(),
+            Verdict::Reachable
+        );
+        assert_eq!(
+            result(Reachability::Cancelled, None).verdict(),
+            Verdict::Cancelled
+        );
+        assert!(!result(Reachability::Cancelled, None).is_working());
+        assert!(!Reachability::Cancelled.is_statistical_evidence());
+        assert!(!Reachability::Unsupported.is_statistical_evidence());
+    }
+
+    #[test]
+    fn debug_output_is_redacted() {
+        // T14: {:?} of a bridge/result must not leak cert/front/url values.
+        let bridge = crate::parse::parse_bridge_line(
+            "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 \
+             url=https://broker-secret.example/ fronts=front-a.example",
+        )
+        .unwrap();
+        let dbg = format!("{bridge:?}");
+        assert!(!dbg.contains("broker-secret"), "{dbg}");
+        assert!(!dbg.contains("front-a"), "{dbg}");
+        let mut r = result(Reachability::Fronted, None);
+        r.raw = bridge.raw.clone();
+        let dbg = format!("{r:?}");
+        assert!(!dbg.contains("broker-secret"), "{dbg}");
     }
 
     #[test]

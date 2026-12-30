@@ -33,6 +33,8 @@
     "timeout": "Timeout (ms)",
     "deepVerify": "Deep verify (obfs4)",
     "deepVerifyHint": "Launch the real obfs4 client to confirm an actual handshake (desktop; requires the PT binary or Tor Browser)",
+    "fullScan": "Full scan (I understand the risk)",
+    "fullScanHint": "Scanning many bridges is visible to your network provider. By default BridgeHop tests at most 12 bridges, 2 at a time, and stops after 3 working ones. Enable full scan only if you accept probing the whole list.",
     "scanBtn": "Scan",
     "stopBtn": "Stop",
     "cat": {
@@ -84,13 +86,15 @@
       "desktopSave": "Saving files is only available in the desktop app.",
       "loaded": "Loaded {count} bridges from {source}{cached}",
       "cachedSuffix": " (cached, network unavailable)",
+      "cacheAge": " (cached, {hours}h old)",
       "saved": "Saved {count} working bridges to {path}",
       "imported": "Imported {count} bridges from the file",
       "importEmpty": "No bridges found in that file.",
       "desktopImport": "Importing files is only available in the desktop app.",
       "copiedLine": "Copied bridge line to clipboard",
       "noneToExport": "No working bridges to export."
-    }
+    },
+    "capabilityNote": "Reachable is not verified: in this build only obfs4 deep verify proves a real handshake; full Tor verification (bootstrap + data) is not included yet."
   },
   "library": {
     "title": "Library",

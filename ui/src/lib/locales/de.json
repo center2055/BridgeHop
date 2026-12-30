@@ -31,6 +31,8 @@
     "timeout": "Zeitlimit (ms)",
     "deepVerify": "Tiefenprüfung (obfs4)",
     "deepVerifyHint": "Den echten obfs4-Client starten, um einen tatsächlichen Handshake zu bestätigen (Desktop; erfordert die PT-Binärdatei oder Tor Browser)",
+    "fullScan": "Vollständiger Scan (ich kenne das Risiko)",
+    "fullScanHint": "Das Scannen vieler Bridges ist für Ihren Netzwerkanbieter sichtbar. Standardmäßig testet BridgeHop höchstens 12 Bridges, 2 gleichzeitig, und stoppt nach 3 funktionierenden. Aktivieren Sie den vollständigen Scan nur, wenn Sie das Prüfen der ganzen Liste akzeptieren.",
     "scanBtn": "Scannen",
     "stopBtn": "Stopp",
     "cat": {
@@ -79,13 +81,20 @@
       "desktopSave": "Das Speichern von Dateien ist nur in der Desktop-App verfügbar.",
       "loaded": "{count} Bridges aus {source} geladen{cached}",
       "cachedSuffix": " (zwischengespeichert, Netzwerk nicht verfügbar)",
+      "cacheAge": " (zwischengespeichert, {hours} Std. alt)",
       "saved": "{count} funktionierende Bridges in {path} gespeichert",
       "imported": "{count} Bridges aus der Datei importiert",
       "importEmpty": "In dieser Datei wurden keine Bridges gefunden.",
       "desktopImport": "Das Importieren von Dateien ist nur in der Desktop-App verfügbar.",
       "copiedLine": "Bridge-Zeile in die Zwischenablage kopiert",
       "noneToExport": "Keine funktionierenden Bridges zum Exportieren."
-    }
+    },
+    "clearLines": "Leeren",
+    "bridgePlaceholder": "Bridge-Zeilen hier einfügen, eine pro Zeile. Beispiele:\n1.1.1.1:443 0123456789ABCDEF0123456789ABCDEF01234567\nobfs4 192.95.36.142:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=qUVQ0srL1JI/vO6V6m/24odNwesD iat-mode=1",
+    "copyWorking": "Funktionierende kopieren ({count})",
+    "copiedAll": "Kopiert!",
+    "shareWorking": "Teilen / Speichern",
+    "capabilityNote": "Erreichbar ist nicht verifiziert: In dieser Version beweist nur die obfs4-Tiefenprüfung einen echten Handshake; die vollständige Tor-Verifizierung (Bootstrap + Daten) ist noch nicht enthalten."
   },
   "library": {
     "title": "Bibliothek",
@@ -98,7 +107,16 @@
       "probes": "Prüfungen",
       "avg": "Durchschn.",
       "lastSeen": "Zuletzt gesehen"
-    }
+    },
+    "clear": "Bibliothek leeren",
+    "clearConfirm": "Leeren bestätigen?",
+    "delete": "Löschen",
+    "deleteConfirm": "Bestätigen?",
+    "allTransports": "Alle Transporte",
+    "uptimeAny": "Beliebige Verfügbarkeit",
+    "copyAll": "{count} kopieren",
+    "copiedAll": "Kopiert!",
+    "noMatch": "Keine Bridges entsprechen den Filtern."
   },
   "history": {
     "title": "Verlauf",
@@ -119,7 +137,14 @@
     "appearance": "Erscheinungsbild",
     "appearanceNote": "Wählen Sie zwischen dem hellen und dem dunklen Design.",
     "language": "Sprache",
-    "languageNote": "Wählen Sie die Anzeigesprache. Sprachen mit Schreibrichtung von rechts nach links werden entsprechend angeordnet."
+    "languageNote": "Wählen Sie die Anzeigesprache. Sprachen mit Schreibrichtung von rechts nach links werden entsprechend angeordnet.",
+    "updates": "Updates",
+    "updatesNote": "Beim Start auf GitHub nach neuen Versionen suchen und informieren, wenn eine verfügbar ist.",
+    "autoUpdate": "Automatisch nach Updates suchen",
+    "checkNow": "Jetzt prüfen",
+    "upToDate": "Sie verwenden die neueste Version.",
+    "updateAvailable": "Version {version} ist verfügbar.",
+    "checkFailed": "Updates konnten nicht geprüft werden. Bitte später erneut versuchen."
   },
   "about": {
     "title": "Über",
@@ -146,6 +171,13 @@
     "viewReleases": "Releases auf GitHub ansehen",
     "license": "Lizenz",
     "licenseNote": "BridgeHop ist freie Software, lizenziert unter der GNU General Public License v3.0 oder höher.",
-    "readLicense": "Lizenz lesen"
+    "readLicense": "Lizenz lesen",
+    "viewOnGithub": "Auf GitHub ansehen"
+  },
+  "update": {
+    "title": "BridgeHop {version} ist verfügbar",
+    "body": "Eine neuere Version ist verfügbar. Öffnen Sie die Download-Seite, um sie zu erhalten.",
+    "download": "Aktualisieren",
+    "later": "Später"
   }
 }

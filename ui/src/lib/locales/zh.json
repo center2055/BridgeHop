@@ -31,6 +31,8 @@
     "timeout": "超时（毫秒）",
     "deepVerify": "深度验证（obfs4）",
     "deepVerifyHint": "启动真实的 obfs4 客户端以确认完成实际握手（桌面端；需要 PT 二进制文件或 Tor Browser）",
+    "fullScan": "完整扫描（我了解风险）",
+    "fullScanHint": "扫描大量网桥对您的网络提供商是可见的。默认情况下，BridgeHop 最多测试 12 个网桥，每次 2 个，并在找到 3 个可用网桥后停止。仅当您接受探测整个列表时才启用完整扫描。",
     "scanBtn": "扫描",
     "stopBtn": "停止",
     "cat": {
@@ -79,13 +81,20 @@
       "desktopSave": "保存文件功能仅在桌面应用中可用。",
       "loaded": "已从 {source} 加载 {count} 个网桥{cached}",
       "cachedSuffix": "（缓存，网络不可用）",
+      "cacheAge": "（缓存，{hours} 小时前）",
       "saved": "已将 {count} 个可用网桥保存到 {path}",
       "imported": "已从文件导入 {count} 个网桥",
       "importEmpty": "该文件中未找到网桥。",
       "desktopImport": "导入文件功能仅在桌面应用中可用。",
       "copiedLine": "已将网桥行复制到剪贴板",
       "noneToExport": "没有可导出的可用网桥。"
-    }
+    },
+    "clearLines": "清除",
+    "bridgePlaceholder": "在此粘贴网桥行，每行一个。例如：\n1.1.1.1:443 0123456789ABCDEF0123456789ABCDEF01234567\nobfs4 192.95.36.142:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=qUVQ0srL1JI/vO6V6m/24odNwesD iat-mode=1",
+    "copyWorking": "复制可用网桥 ({count})",
+    "copiedAll": "已复制！",
+    "shareWorking": "分享 / 保存",
+    "capabilityNote": "可达不等于已验证：此版本中只有 obfs4 深度验证能证明真实握手；完整的 Tor 验证（引导 + 数据）尚未包含。"
   },
   "library": {
     "title": "库",
@@ -98,7 +107,16 @@
       "probes": "探测次数",
       "avg": "平均",
       "lastSeen": "最近一次发现"
-    }
+    },
+    "clear": "清空库",
+    "clearConfirm": "确认清空？",
+    "delete": "删除",
+    "deleteConfirm": "确认？",
+    "allTransports": "所有传输方式",
+    "uptimeAny": "任意可用率",
+    "copyAll": "复制 {count}",
+    "copiedAll": "已复制！",
+    "noMatch": "没有网桥符合筛选条件。"
   },
   "history": {
     "title": "历史记录",
@@ -119,7 +137,14 @@
     "appearance": "外观",
     "appearanceNote": "在浅色和深色主题之间选择。",
     "language": "语言",
-    "languageNote": "选择显示语言。从右到左的语言将按相应方式排版。"
+    "languageNote": "选择显示语言。从右到左的语言将按相应方式排版。",
+    "updates": "更新",
+    "updatesNote": "启动时在 GitHub 上检查新版本，有可用更新时通知您。",
+    "autoUpdate": "自动检查更新",
+    "checkNow": "立即检查",
+    "upToDate": "您已使用最新版本。",
+    "updateAvailable": "版本 {version} 已可用。",
+    "checkFailed": "无法检查更新。请稍后再试。"
   },
   "about": {
     "title": "关于",
@@ -146,6 +171,13 @@
     "viewReleases": "在 GitHub 上查看发布版本",
     "license": "许可证",
     "licenseNote": "BridgeHop 是自由软件，依据 GNU General Public License v3.0 或更高版本授权。",
-    "readLicense": "阅读许可证"
+    "readLicense": "阅读许可证",
+    "viewOnGithub": "在 GitHub 上查看"
+  },
+  "update": {
+    "title": "BridgeHop {version} 已可用",
+    "body": "有更新的版本可用。打开下载页面获取。",
+    "download": "更新",
+    "later": "稍后"
   }
 }

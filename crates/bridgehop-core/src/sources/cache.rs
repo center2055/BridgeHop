@@ -17,24 +17,67 @@ struct CacheStore {
     entries: HashMap<String, CacheEntry>,
 }
 
+/// A cached list older than this is stale and must be labelled as such
+/// wherever it is shown (spec D16).
+pub const FRESH_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CacheEntry {
-    /// When these lines were fetched (Unix seconds); retained for diagnostics.
+    /// When these lines were fetched (Unix seconds).
     pub updated_unix: u64,
     pub lines: Vec<String>,
 }
 
+impl CacheEntry {
+    /// Age of this entry in seconds at `now_unix`.
+    pub fn age_secs(&self, now_unix: u64) -> u64 {
+        now_unix.saturating_sub(self.updated_unix)
+    }
+
+    /// Fresh means within [`FRESH_TTL_SECS`]; older entries are stale and
+    /// may only be served labelled with their age (D16).
+    pub fn is_fresh(&self, now_unix: u64) -> bool {
+        self.age_secs(now_unix) <= FRESH_TTL_SECS
+    }
+}
+
 /// Store fetched lines for a key.
-pub fn put(key: &str, lines: &[String]) {
+///
+/// Never shrink good data (spec D2): if a fetch returns fewer lines than the
+/// cache already holds (e.g. every mirror failed and only built-ins came
+/// back), the cached lines are kept and merged with the new ones instead of
+/// being overwritten.
+/// Returns the stored entry's fetch timestamp. When a smaller fetch is
+/// merged into a larger cached list (D2), the timestamp stays at the older
+/// fetch: merged data must not masquerade as fresh (D16).
+pub fn put(key: &str, lines: &[String]) -> u64 {
     let mut store = load();
+    let (merged, updated_unix) = match store.entries.get(key) {
+        Some(existing) if existing.lines.len() > lines.len() => {
+            (merge_lines(&existing.lines, lines), existing.updated_unix)
+        }
+        _ => (lines.to_vec(), now_unix()),
+    };
     store.entries.insert(
         key.to_string(),
         CacheEntry {
-            updated_unix: now_unix(),
-            lines: lines.to_vec(),
+            updated_unix,
+            lines: merged,
         },
     );
     let _ = save(&store);
+    updated_unix
+}
+
+/// Union of two line lists, first-seen order preserved.
+fn merge_lines(existing: &[String], new: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    existing
+        .iter()
+        .chain(new.iter())
+        .filter(|line| seen.insert((*line).clone()))
+        .cloned()
+        .collect()
 }
 
 /// Retrieve a cached entry for a key, if present.
@@ -53,12 +96,42 @@ fn load() -> CacheStore {
 fn save(store: &CacheStore) -> std::io::Result<()> {
     let dir = paths::ensure_data_dir()?;
     let json = serde_json::to_string(store).map_err(std::io::Error::other)?;
-    std::fs::write(dir.join(CACHE_FILE), json)
+    // Atomic replace (D10): a crash mid-write must not corrupt the cache.
+    let tmp = dir.join(format!("{CACHE_FILE}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, dir.join(CACHE_FILE))
 }
 
-fn now_unix() -> u64 {
+pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_age_and_freshness_are_enforced() {
+        // D16: age is computed and freshness expires after the TTL.
+        let entry = CacheEntry {
+            updated_unix: 1_000_000,
+            lines: vec!["x".to_string()],
+        };
+        assert_eq!(entry.age_secs(1_000_000 + 3600), 3600);
+        assert!(entry.is_fresh(1_000_000 + FRESH_TTL_SECS));
+        assert!(!entry.is_fresh(1_000_000 + FRESH_TTL_SECS + 1));
+        // Clock skew backwards must not underflow.
+        assert_eq!(entry.age_secs(0), 0);
+    }
+
+    #[test]
+    fn merge_never_shrinks_cached_lines() {
+        // D2 regression.
+        let existing = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let new = vec!["b".to_string(), "d".to_string()];
+        assert_eq!(merge_lines(&existing, &new), vec!["a", "b", "c", "d"]);
+    }
 }
