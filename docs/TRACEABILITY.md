@@ -139,3 +139,4 @@ external: owner workflow-apply, live-network S4, phone/Iran, Arti upstream.
 fmt 0 · clippy core+cli `--all-targets --all-features -D warnings` 0 ·
 tests **201 unit + 16 property passed / 1 live ignored** · cargo deny ok ·
 UI locales 8×211, check/build 0/0 · Termux 103/103 · shellcheck 0.
+| macOS CI test step | HARDENED (local) / UNVERIFIED (CI) | Run 52824978872: windows/ubuntu/front-end success, macos-26-intel Test exit 101. Likely wall-clock concurrency race + system-proxy mock client + tight budgets on slow Intel runner; fixed deterministically (barrier max_in_flight, no_proxy test client, raised budgets, verified dead ports, ::error:: panic-hook diagnostic). Local: fmt/clippy 0, 211+16 tests passed. Green pending parent push + rerun |

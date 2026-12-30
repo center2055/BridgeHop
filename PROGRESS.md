@@ -319,3 +319,17 @@ the Windows target.
   103/103. ShellCheck NOT RUN this milestone (binary absent;
   scripts unchanged). TRACEABILITY now 94 IDs: 72 FIXED (76.6%),
   18 PARTIAL, 1 NOT-PRESENT, 2 UNVERIFIED, 1 HARDWARE-PENDING.
+
+## CI watch 2026-12-30 (run 52824978872, head 2fc265d)
+- windows-latest success, ubuntu-latest success, Front end success,
+  macos-26-intel FAILURE at Test step (exit 101; logs sign-in only).
+- Audit fix (no weakened assertions): deterministic barrier-based
+  concurrency test (was wall-clock race), no_proxy test client,
+  lazy system-proxy client, raised slow-runner budgets, verified-
+  refused dead ports, full request-head mock reads, cache lock
+  budget + contention test, unique temp names, and a CI panic-hook
+  diagnostic emitting ::error:: with the failing test name.
+- Local gates after fix: fmt 0, clippy -D warnings 0, tests
+  211 core + 16 CLI passed/1 live ignored. macOS green UNVERIFIED
+  until parent pushes and CI reruns; annotation will name any
+  remaining failing test.

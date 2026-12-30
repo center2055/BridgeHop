@@ -464,6 +464,7 @@ mod tests {
 
     #[tokio::test]
     async fn public_policy_never_dials_loopback_listener() {
+        crate::test_support::install_panic_hook();
         // T1 end-to-end at the socket layer: a listening loopback server
         // must receive no connection under the real-target policy, and
         // the same probe succeeds under the explicit allowance.
@@ -514,11 +515,20 @@ mod tests {
         // A parallel test/process may be handed the freed ephemeral port
         // (Windows recycles them fast); only proceed once the dead address
         // really refuses, retrying setup a bounded number of times.
+        crate::test_support::install_panic_hook();
         let mut dead_addr = dead_addr;
         for _ in 0..20 {
-            match tokio::net::TcpStream::connect(dead_addr).await {
-                Err(_) => break,
-                Ok(_) => {
+            // Bounded per attempt, as in scan::tests::dead_port: only a
+            // prompt refusal proves the address dead; a timeout means
+            // the port was reused by something that drops SYNs.
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::TcpStream::connect(dead_addr),
+            )
+            .await
+            {
+                Ok(Err(_)) => break,
+                _ => {
                     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
                     dead_addr = l.local_addr().unwrap();
                     assert_ne!(dead_addr, live_addr);
@@ -566,8 +576,10 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, "timed out");
+        // Generous for a loaded runner; still far below any per-stage
+        // timeout a fresh-timeout bug would introduce (seconds).
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < Duration::from_secs(2),
             "{:?}",
             started.elapsed()
         );

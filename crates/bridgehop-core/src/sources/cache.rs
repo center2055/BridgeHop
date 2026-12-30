@@ -289,9 +289,12 @@ fn save(store: &CacheStore) -> std::io::Result<()> {
 }
 
 /// Advisory cross-process lock for load-merge-save (D10 locked writes).
-/// Time-bounded and stale-breaking: after ~2 s, or if the lock file is
+/// Time-bounded and stale-breaking: after ~5 s, or if the lock file is
 /// older than 30 s (a crashed holder), the write proceeds unlocked rather
-/// than blocking a fetch. Best-effort like the rest of the cache.
+/// than blocking a fetch. Best-effort like the rest of the cache. The
+/// budget covers a holder doing load-merge-save of a large cache on a
+/// slow disk/runner; giving up earlier would silently lose the mutual
+/// exclusion the lock exists for.
 struct FileLock {
     path: std::path::PathBuf,
     held: bool,
@@ -300,9 +303,19 @@ struct FileLock {
 impl FileLock {
     fn acquire() -> Self {
         let path = paths::data_dir().join(format!("{CACHE_FILE}.lock"));
+        if paths::ensure_data_dir().is_err() {
+            return FileLock { path, held: false };
+        }
+        Self::acquire_at(path, 250)
+    }
+
+    /// Acquire the lock at `path`, retrying every 20 ms up to `attempts`
+    /// times. Split out so contention/stale behaviour is unit-testable
+    /// against a temp path instead of the real data directory.
+    fn acquire_at(path: std::path::PathBuf, attempts: usize) -> Self {
         let mut held = false;
-        if paths::ensure_data_dir().is_ok() {
-            for _ in 0..100 {
+        {
+            for _ in 0..attempts {
                 match std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -377,7 +390,44 @@ mod tests {
     use super::*;
 
     fn lines(items: &[&str]) -> Vec<String> {
+        crate::test_support::install_panic_hook();
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn unique_lock_path(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "bridgehop-cache-lock-{tag}-{}-{seq}.lock",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn file_lock_contention_is_bounded_and_release_frees_it() {
+        crate::test_support::install_panic_hook();
+        let path = unique_lock_path("contention");
+        let _ = std::fs::remove_file(&path);
+        let first = FileLock::acquire_at(path.clone(), 5);
+        assert!(first.held, "uncontended lock is held");
+        // A second acquirer gives up after its bounded budget instead of
+        // blocking forever (or stealing the lock).
+        let started = std::time::Instant::now();
+        let second = FileLock::acquire_at(path.clone(), 5);
+        assert!(!second.held, "contended lock is not stolen");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "contention wait is bounded, took {:?}",
+            started.elapsed()
+        );
+        drop(second);
+        assert!(path.exists(), "giving up must not delete the holder's lock");
+        drop(first);
+        assert!(!path.exists(), "release removes the lock file");
+        let third = FileLock::acquire_at(path.clone(), 5);
+        assert!(third.held, "lock is re-acquirable after release");
+        drop(third);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

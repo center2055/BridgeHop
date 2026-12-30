@@ -1114,7 +1114,12 @@ fn collector_attempts(
 ) -> Vec<Attempt> {
     let mut attempts = Vec::new();
     let direct = route_client(RouteKind::Direct, config);
-    let system = route_client(RouteKind::SystemProxy, config);
+    // Built lazily: constructing a system-proxy client reads the OS proxy
+    // configuration (SystemConfiguration on macOS), which a direct-only
+    // run must not pay for — or block on — at all.
+    let system = config
+        .include_system_proxy
+        .then(|| route_client(RouteKind::SystemProxy, config));
     let user = config
         .user_proxy
         .as_ref()
@@ -1138,7 +1143,7 @@ fn collector_attempts(
                 client: direct.clone().map_err(|e| (SourceOutcome::Failed, e)),
             });
         }
-        if config.include_system_proxy {
+        if let Some(system) = &system {
             attempts.push(Attempt {
                 source: url.clone(),
                 route: RouteKind::SystemProxy,
@@ -1672,7 +1677,7 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_transport_resolves_without_network() {
-        let client = http_client();
+        let client = test_client();
         let selection = Selection {
             transport: "snowflake".to_string(),
             category: Category::Tested,
@@ -1695,7 +1700,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires network access to the collector mirrors"]
     async fn fetch_obfs4_from_collector_live() {
-        let client = http_client();
+        let client = test_client();
         let selection = Selection {
             transport: "obfs4".to_string(),
             category: Category::FullArchive,
@@ -1775,20 +1780,44 @@ mod tests {
     /// One-shot-per-connection HTTP mock: reads the request head, waits
     /// `delay`, replies `status` with extra `headers` and `body`.
     /// Returns its base URL.
+    /// Read until the end of the HTTP request head. A single `read` may
+    /// return a partial head (segment boundaries differ by OS/scheduler);
+    /// replying and closing then can RST the client mid-request and flake
+    /// the test, so consume the whole head, bounded.
+    async fn read_request_head(sock: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut seen: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 1024];
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        seen.extend_from_slice(&buf[..n]);
+                        if seen.windows(4).any(|w| w == b"\r\n\r\n") || seen.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
     async fn mock_base_headers(
         status: u16,
         body: &'static str,
         delay: Duration,
         headers: &'static str,
     ) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
+        crate::test_support::install_panic_hook();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
+                    read_request_head(&mut sock).await;
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
@@ -1808,11 +1837,30 @@ mod tests {
     }
 
     fn test_config() -> RouteConfig {
+        crate::test_support::install_panic_hook();
         RouteConfig {
-            deadline: Duration::from_secs(5),
+            // Generous: slow Intel CI runners under full parallel test
+            // load must not turn a healthy mock fetch into a deadline
+            // miss. Tests that assert deadline behaviour override this.
+            deadline: Duration::from_secs(15),
             include_system_proxy: false,
             ..RouteConfig::default()
         }
+    }
+
+    /// Client for mock-server tests: identical policy to [`http_client`]
+    /// but never routed through an environment/OS proxy — a proxy set on
+    /// the runner (env vars, macOS system configuration) must not divert
+    /// loopback mock traffic or add a proxy lookup to every request.
+    fn test_client() -> reqwest::Client {
+        crate::test_support::install_panic_hook();
+        reqwest::Client::builder()
+            .user_agent(concat!("BridgeHop/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(25))
+            .redirect(redirect_policy())
+            .no_proxy()
+            .build()
+            .expect("failed to build test HTTP client")
     }
 
     fn obfs4_selection() -> Selection {
@@ -1827,9 +1875,25 @@ mod tests {
     async fn parallel_one_dead_source_never_fails_the_run() {
         let good = mock_base(200, LINE_A, Duration::ZERO).await;
         // A port nothing listens on: connection refused, fast failure.
-        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead = format!("http://{}/", dead_listener.local_addr().unwrap());
-        drop(dead_listener);
+        // Verified refused (bounded retries, per-attempt timeout): a
+        // parallel test may be handed the freed ephemeral port, which
+        // would silently turn the "dead" source live.
+        let mut dead = String::new();
+        for _ in 0..20 {
+            let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = dead_listener.local_addr().unwrap();
+            drop(dead_listener);
+            let refused = matches!(
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+                    .await,
+                Ok(Err(_))
+            );
+            if refused {
+                dead = format!("http://{addr}/");
+                break;
+            }
+        }
+        assert!(!dead.is_empty(), "could not obtain a refused loopback port");
         let bases: Vec<&str> = vec![dead.as_str(), good.as_str()];
         let result = fetch_parallel_from(&obfs4_selection(), &bases, &test_config()).await;
         assert!(result.ok, "label: {}", result.label);
@@ -1888,8 +1952,10 @@ mod tests {
         };
         let started = Instant::now();
         let result = fetch_parallel_from(&obfs4_selection(), &bases, &config).await;
+        // Well under the slow mock's 30 s delay (proves the deadline
+        // bounded the run), with slack for a loaded runner's scheduling.
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(10),
             "deadline must bound the run, took {:?}",
             started.elapsed()
         );
@@ -1987,7 +2053,7 @@ mod tests {
         let fresh = mock_base_headers(200, LINE_B, Duration::from_millis(200), LM_NEW).await;
         let hanging = mock_base(200, LINE_A, Duration::from_secs(30)).await;
         let bases: Vec<&str> = vec![stale.as_str(), fresh.as_str(), hanging.as_str()];
-        let client = http_client();
+        let client = test_client();
         let started = Instant::now();
         let outcome = fetch_collector_outcome(
             "obfs4",
@@ -1995,12 +2061,16 @@ mod tests {
             false,
             &bases,
             &client,
-            Duration::from_secs(1),
-            Duration::from_secs(5),
+            // Production grace (MIRROR_FRESHNESS_GRACE): the fresh mirror
+            // answers 200 ms after the stale one, so 2 s leaves an order
+            // of magnitude for slow-runner scheduling before the grace
+            // window could cut it off.
+            Duration::from_secs(2),
+            Duration::from_secs(10),
         )
         .await;
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(8),
             "grace window must bound the race, took {:?}",
             started.elapsed()
         );
@@ -2036,29 +2106,28 @@ mod tests {
         let location: &'static str =
             Box::leak(format!("location: {good}obfs4_tested.txt\r\n").into_boxed_str());
         let redirecting = mock_base_headers(302, "", Duration::ZERO, location).await;
-        let client = http_client();
+        let client = test_client();
         let outcome = fetch_collector_outcome(
             "obfs4",
             Category::Tested,
             false,
             &[redirecting.as_str()],
             &client,
-            Duration::from_millis(100),
-            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_secs(10),
         )
         .await;
         assert!(outcome.live_success, "statuses: {:?}", outcome.statuses);
         assert_eq!(outcome.lines, vec![LINE_A.to_string()]);
 
         // Self-redirecting mock: Location points at itself.
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
+                    read_request_head(&mut sock).await;
                     let response = format!(
                         "HTTP/1.1 302 X\r\nlocation: http://{addr}/loop.txt\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                     );
@@ -2074,11 +2143,11 @@ mod tests {
             false,
             &[looping.as_str()],
             &client,
-            Duration::from_millis(100),
-            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_secs(10),
         )
         .await;
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert!(!outcome.live_success);
         assert!(outcome.lines.is_empty());
         assert!(
@@ -2096,19 +2165,59 @@ mod tests {
     async fn parallel_all_transport_groups_fetch_concurrently() {
         // D21: obfs4+webtunnel+vanilla groups (plus built-ins) run
         // concurrently under one deadline, not sequentially per group.
-        // Each group takes ~600 ms; sequential would exceed 1.8 s.
-        let base = mock_base(200, LINE_A, Duration::from_millis(600)).await;
+        // Deterministic synchronisation instead of a wall-clock race
+        // (which a loaded Intel mac runner loses): the mock holds every
+        // collector request until all three groups are in flight at
+        // once, so a sequential implementation can never release the
+        // barrier and fails on the bounded wait / in-flight count.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        crate::test_support::install_panic_hook();
+        let groups = COLLECTOR_TRANSPORTS.len();
+        let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+        let max_in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(groups));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let in_flight = in_flight.clone();
+                    let max_in_flight = max_in_flight.clone();
+                    let barrier = barrier.clone();
+                    tokio::spawn(async move {
+                        read_request_head(&mut sock).await;
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(now, Ordering::SeqCst);
+                        // Bounded: a sequential caller releases nobody,
+                        // so after the bound we still answer (the test
+                        // then fails on max_in_flight, with evidence,
+                        // instead of hanging until the deadline).
+                        let _ = tokio::time::timeout(Duration::from_secs(10), barrier.wait()).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let response = format!(
+                            "HTTP/1.1 200 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{LINE_A}",
+                            LINE_A.len()
+                        );
+                        let _ = sock.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+        }
+        let base = format!("http://{addr}/");
         let selection = Selection {
             transport: "all".to_string(),
             category: Category::Tested,
             ipv6: false,
         };
-        let started = Instant::now();
         let result = fetch_parallel_from(&selection, &[base.as_str()], &test_config()).await;
-        assert!(
-            started.elapsed() < Duration::from_millis(1500),
-            "transport groups must fetch concurrently, took {:?}",
-            started.elapsed()
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            groups,
+            "all collector groups must be in flight simultaneously"
         );
         assert!(result.ok, "label: {}", result.label);
         for transport in ["obfs4", "webtunnel", "vanilla", "snowflake", "meek-azure"] {

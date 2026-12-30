@@ -1251,8 +1251,13 @@ mod tests {
 
     #[test]
     fn migration_from_v2_file_backs_up_and_preserves_data() {
+        crate::test_support::install_panic_hook();
+        // Unique per run: pid + a process-wide sequence (wall-clock nanos
+        // alone can collide on coarse clocks / parallel test binaries).
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "bh-migrate-{}-{}",
+            "bh-migrate-{}-{seq}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -575,6 +575,7 @@ mod tests {
     /// handshake until the probe deadline, which made these tests
     /// timing-dependent there.
     fn accept_and_close(listener: TcpListener) {
+        crate::test_support::install_panic_hook();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 drop(stream);
@@ -588,6 +589,7 @@ mod tests {
     /// would invert "dead target" assertions; retry setup, bounded, until
     /// the port really refuses. Final assertions are unchanged.
     async fn dead_port(exclude: Option<u16>) -> u16 {
+        crate::test_support::install_panic_hook();
         for _ in 0..20 {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -595,10 +597,18 @@ mod tests {
                 continue;
             }
             drop(listener);
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err()
-            {
+            // Per-attempt timeout: a reused port whose new owner drops
+            // SYNs (or a wedged loopback stack) must not hang setup
+            // forever — only a prompt refusal counts as dead.
+            let refused = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::net::TcpStream::connect(("127.0.0.1", port))
+                )
+                .await,
+                Ok(Err(_))
+            );
+            if refused {
                 return port;
             }
         }

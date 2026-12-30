@@ -341,7 +341,7 @@ async fn kill_process_tree(child: &mut tokio::process::Child) {
         taskkill_tree(pid).await;
     }
     // Reap with a bound; SIGKILL/taskkill should land immediately.
-    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+    if tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
         .is_err()
     {
@@ -928,8 +928,15 @@ mod tests {
         // D8: cleanup must kill the PT's helpers, not only the direct
         // child. A shell spawning a background sleep stands in for a PT
         // with a helper process, in its own process group as at spawn.
-        let pid_file =
-            std::env::temp_dir().join(format!("bridgehop-pt-tree-test-{}", std::process::id()));
+        crate::test_support::install_panic_hook();
+        // Unique per run (pid alone collides across concurrent test
+        // binaries / stale files from a crashed run).
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid_file = std::env::temp_dir().join(format!(
+            "bridgehop-pt-tree-test-{}-{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&pid_file);
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
@@ -944,7 +951,9 @@ mod tests {
         let mut child = cmd.spawn().unwrap();
         // Wait (bounded) for the grandchild pid to be recorded.
         let mut grandchild: Option<i32> = None;
-        for _ in 0..100 {
+        // 10 s bound: process spawn + shell startup on a loaded Intel
+        // mac runner can take far longer than the old 2 s poll.
+        for _ in 0..500 {
             if let Ok(text) = std::fs::read_to_string(&pid_file) {
                 if let Ok(pid) = text.trim().parse::<i32>() {
                     grandchild = Some(pid);
@@ -962,7 +971,9 @@ mod tests {
             fn kill(pid: i32, sig: i32) -> i32;
         }
         let mut gone = false;
-        for _ in 0..100 {
+        // 10 s bound: reparenting/reaping by launchd under load is not
+        // instant; the assertion (grandchild gone) is unchanged.
+        for _ in 0..500 {
             // SAFETY: signal 0 only probes existence.
             if unsafe { kill(grandchild, 0) } != 0 {
                 gone = true;
