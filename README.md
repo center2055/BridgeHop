@@ -10,10 +10,12 @@ with built-in bridge lists and live sources, and you can add your own.
 
 > **What a result means (honestly):** a TCP/TLS reachability pass proves only that the
 > endpoint or front host answered from your network — it is **not** proof that the bridge
-> carries Tor traffic. The optional desktop *deep verify* (obfs4) additionally proves a real
-> pluggable-transport handshake. Full verification — an isolated Tor bootstrapping through
-> the bridge and moving real data — is specified in `docs/SPEC.md` and is not yet
-> implemented; BridgeHop never labels a bridge "verified" without that evidence.
+> carries Tor traffic. **Real verification** (Verify page / `bridgehop verify`) runs an
+> isolated Tor through exactly one bridge: **VERIFIED** only after bootstrap to 100% *and*
+> real data over a circuit (S4); **STABLE** after a later-session re-pass (S5).
+> BOOTSTRAPPED is explicitly *not* verified. See `docs/VERIFICATION.md` for the stage
+> model and the current evidence labels — a live-network S4 pass is still UNVERIFIED
+> until recorded on a direct-egress network or the owner's phone.
 
 Built with [Tauri](https://tauri.app) (a small Rust core + web UI) and a matching command-line
 companion that shares the same engine.
@@ -29,6 +31,10 @@ companion that shares the same engine.
 - **Built-in lists & live sources** — the community bridge collector (with mirror fallback),
   built-in defaults for fronted transports, and your own bridges (pasted or imported from a file).
   Fetched lists are cached and served (stale) when you're offline.
+- **Real verification** (desktop/CLI/Termux) — isolated Tor per bridge with S0–S5 stage
+  timeline, typed failure codes, safety caps (12 candidates, 2 concurrent, stop after
+  3 VERIFIED), per-network quarantine/ranking, flight-recorder export, and
+  VERIFIED-only export with test time and network label.
 - **Deep verify** (desktop) — optionally launch the real obfs4 client (lyrebird/obfs4proxy) to
   confirm an actual handshake; prompts you to install it if it's missing.
 - **Scan history & reliability** — every eligible probe (success and failure) is recorded;
@@ -107,8 +113,11 @@ bridgehop history --reliability                # per-bridge uptime leaderboard
 
 The release workflow (run on a `v*` tag or manually) builds the desktop bundles for Windows,
 Linux, and macOS, the CLI for each platform, and an Android arm64 APK, and uploads them all to a
-draft GitHub Release. Code signing is left to the maintainer (configure the relevant secrets in
-the workflow); the Android APK is debug-signed for sideloading.
+draft GitHub Release with SHA256SUMS, an SBOM and provenance attestations. The Android job
+**fails** without the signing secrets — a debug APK is never published — and verifies the
+signer against `ANDROID_CERT_SHA256`. Note: the rewritten workflow files are currently
+**owner-apply** (the agent's GitHub App has no workflows permission); see PR #1 and
+`docs/TRACEABILITY.md`. APK/CI execution of the new workflows is UNVERIFIED until applied.
 
 ## License
 

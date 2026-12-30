@@ -8,6 +8,7 @@
 //!   broker reply can never produce `VERIFIED` (traps T2/T3).
 //! - Cancelled is evidence-free and excluded from statistics (D13).
 
+pub mod advanced;
 pub mod control;
 pub mod data;
 pub mod engine;
@@ -291,6 +292,12 @@ pub struct VerifyOptions {
     pub network_label: String,
     pub vpn_detected: bool,
     pub run_id: String,
+    /// Session identifier for S5 STABLE (a later session must re-pass S4).
+    pub session_id: String,
+    /// Warm re-check (T9): directory holding cached consensus/descriptors
+    /// to copy into the fresh DataDirectory. State is never copied, and
+    /// cold/warm timings are never compared.
+    pub warm_from: Option<PathBuf>,
 }
 
 impl Default for VerifyOptions {
@@ -308,6 +315,8 @@ impl Default for VerifyOptions {
             network_label: String::new(),
             vpn_detected: false,
             run_id: String::new(),
+            session_id: String::new(),
+            warm_from: None,
         }
     }
 }
@@ -335,6 +344,8 @@ pub struct VerifyRecord {
     pub tor_version: Option<String>,
     pub pt_version: Option<String>,
     pub timestamp_unix: u64,
+    #[serde(default)]
+    pub session_id: String,
     pub flight: Vec<String>,
 }
 
@@ -348,7 +359,8 @@ impl VerifyRecord {
             highest_stage: None,
             failure: None,
             stages: Vec::new(),
-            cold: true,
+            cold: opts.warm_from.is_none(),
+            session_id: opts.session_id.clone(),
             bootstrap_percent: 0,
             bootstrap_ms: None,
             first_byte_ms: None,

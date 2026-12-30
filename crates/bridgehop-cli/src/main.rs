@@ -44,6 +44,64 @@ enum Command {
     /// Check what this machine can run (tor / lyrebird presence).
     /// Exit 0 = verification possible, 1 = tor missing, 2 = error.
     Doctor(DoctorArgs),
+    /// Panic wipe (A12): delete all recorded bridges/scans/verify
+    /// records and the source cache. Requires --yes.
+    PanicWipe(PanicWipeArgs),
+    /// Replay a redacted flight-recorder export (A3) and check its
+    /// verdict against its stage evidence. Exit 0 = consistent.
+    FlightReplay(FlightReplayArgs),
+    /// Create a signed offline pack (A11) from VERIFIED/STABLE lines in
+    /// the store. The 32-byte Ed25519 seed file is created if missing
+    /// (owner-only); never share the seed.
+    PackCreate(PackCreateArgs),
+    /// Verify a signed offline pack's signature and print its lines.
+    PackVerify(PackVerifyArgs),
+    /// Connect mode (A9, partial): loopback SOCKS forwarder with
+    /// health-checked failover across already-running tor SOCKS
+    /// endpoints. Launching/managing those tors is not yet automated.
+    Connect(ConnectArgs),
+}
+
+#[derive(Args)]
+struct PanicWipeArgs {
+    /// Confirm the wipe. Without it, nothing is deleted.
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Args)]
+struct FlightReplayArgs {
+    /// Flight-recorder JSON file (from verify --flight-out).
+    file: PathBuf,
+}
+
+#[derive(Args)]
+struct PackCreateArgs {
+    /// Ed25519 seed file (32 raw bytes; created owner-only if missing).
+    #[arg(long)]
+    key: PathBuf,
+    /// Only pack bridges verified on this network label.
+    #[arg(long, default_value = "")]
+    network_label: String,
+    /// Output pack JSON file.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct PackVerifyArgs {
+    /// Pack JSON file to verify.
+    file: PathBuf,
+}
+
+#[derive(Args)]
+struct ConnectArgs {
+    /// Loopback bind address for the SOCKS forwarder.
+    #[arg(long, default_value = "127.0.0.1:19050")]
+    bind: String,
+    /// Upstream tor SOCKS endpoint (repeatable, failover order).
+    #[arg(long = "socks", required = true)]
+    socks: Vec<String>,
 }
 
 #[derive(Args)]
@@ -57,6 +115,15 @@ struct DoctorArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = SourcesFormat::Lines)]
     format: SourcesFormat,
+    /// Also probe foreign/domestic control hosts (A5).
+    #[arg(long)]
+    check_controls: bool,
+    /// Foreign control host URL.
+    #[arg(long, default_value = "https://check.torproject.org/api/ip")]
+    control_foreign: String,
+    /// Domestic control host URL (set one domestic on your network).
+    #[arg(long, default_value = "")]
+    control_domestic: String,
 }
 
 #[derive(Args)]
@@ -107,6 +174,32 @@ struct VerifyArgs {
     /// Output format (json = full records incl. flight timeline).
     #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
     format: OutputFormat,
+    /// Warm re-check (T9): copy cached consensus/descriptors from this
+    /// directory (never state). Timings are not comparable to cold runs.
+    #[arg(long)]
+    warm_from: Option<PathBuf>,
+    /// Session id for S5 STABLE (default: this process). A later
+    /// session re-passing S4 >=10 min after an earlier pass is STABLE.
+    #[arg(long)]
+    session: Option<String>,
+    /// Do not record results in the store (no S5/quarantine memory).
+    #[arg(long)]
+    no_store: bool,
+    /// Test quarantined bridges anyway (default: held back per §9.1).
+    #[arg(long)]
+    include_quarantined: bool,
+    /// Write redacted flight-recorder JSON (one file per record) here.
+    #[arg(long)]
+    flight_out: Option<PathBuf>,
+    /// Probe control hosts first (A5); abort if the local network is down.
+    #[arg(long)]
+    check_controls: bool,
+    /// Foreign control host URL.
+    #[arg(long, default_value = "https://check.torproject.org/api/ip")]
+    control_foreign: String,
+    /// Domestic control host URL.
+    #[arg(long, default_value = "")]
+    control_domestic: String,
 }
 
 #[derive(Args)]
@@ -267,7 +360,12 @@ async fn main() -> ExitCode {
         Command::Export(args) => run_export(args).await,
         Command::Capabilities(args) => run_capabilities(args),
         Command::Verify(args) => run_verify(args).await,
-        Command::Doctor(args) => run_doctor(args),
+        Command::Doctor(args) => run_doctor(args).await,
+        Command::PanicWipe(args) => run_panic_wipe(args),
+        Command::FlightReplay(args) => run_flight_replay(args),
+        Command::PackCreate(args) => run_pack_create(args),
+        Command::PackVerify(args) => run_pack_verify(args),
+        Command::Connect(args) => run_connect(args).await,
     };
     match ok {
         Ok(true) => ExitCode::SUCCESS,
@@ -373,7 +471,9 @@ async fn run_scan(args: ScanArgs) -> io::Result<bool> {
                 transport_filter: String::new(),
                 deep: args.deep,
             };
-            let _ = store.record_run(&meta, &results);
+            if let Err(e) = store.record_run(&meta, &results) {
+                eprintln!("warning: could not record scan history: {e}");
+            }
         }
     }
 
@@ -647,7 +747,7 @@ fn ago(unix: u64) -> String {
     }
 }
 
-fn run_doctor(args: DoctorArgs) -> io::Result<bool> {
+async fn run_doctor(args: DoctorArgs) -> io::Result<bool> {
     use bridgehop_core::verify::engine::doctor;
     use bridgehop_core::verify::VerifyOptions;
     let opts = VerifyOptions {
@@ -674,12 +774,192 @@ fn run_doctor(args: DoctorArgs) -> io::Result<bool> {
                 "can verify (S3/S4): {}",
                 if report.can_verify { "yes" } else { "no" }
             );
+            println!("data dir: {}", report.data_dir);
+            println!(
+                "store: {} · source cache: {}",
+                if report.store_present {
+                    "present"
+                } else {
+                    "absent"
+                },
+                if report.source_cache_present {
+                    "present"
+                } else {
+                    "absent"
+                }
+            );
             for note in &report.notes {
                 eprintln!("note: {note}");
             }
         }
     }
+    if args.check_controls {
+        use bridgehop_core::verify::advanced::{check_controls, ControlHosts};
+        let hosts = ControlHosts {
+            foreign: args.control_foreign.clone(),
+            domestic: args.control_domestic.clone(),
+        };
+        let controls = check_controls(&hosts, Duration::from_secs(5)).await;
+        eprintln!(
+            "controls: foreign_up={} domestic_up={:?} verdict={:?}",
+            controls.foreign_up, controls.domestic_up, controls.verdict
+        );
+        if matches!(
+            controls.verdict,
+            bridgehop_core::verify::advanced::ControlVerdict::LocalNetworkDown
+        ) {
+            eprintln!("local network appears down; bridge results would not be representative");
+            return Ok(false);
+        }
+    }
     Ok(report.can_verify)
+}
+
+fn run_panic_wipe(args: PanicWipeArgs) -> io::Result<bool> {
+    if !args.yes {
+        eprintln!("panic-wipe deletes all recorded bridges, scans, verify records and the source cache. Re-run with --yes to confirm.");
+        return Ok(false);
+    }
+    let mut store = Store::open().map_err(io::Error::other)?;
+    store.panic_wipe().map_err(io::Error::other)?;
+    let cache_removed = bridgehop_core::sources::cache::wipe();
+    eprintln!(
+        "panic wipe done: store cleared{}",
+        if cache_removed {
+            ", source cache removed"
+        } else {
+            " (no source cache file present)"
+        }
+    );
+    Ok(true)
+}
+
+fn run_flight_replay(args: FlightReplayArgs) -> io::Result<bool> {
+    let text = std::fs::read_to_string(&args.file)?;
+    match bridgehop_core::verify::advanced::replay_flight(&text) {
+        Ok(case) => {
+            println!(
+                "flight consistent: verdict={} highest_stage={} failure={} stages={}",
+                case.verdict.label(),
+                case.highest_stage.as_deref().unwrap_or("-"),
+                case.failure.as_deref().unwrap_or("-"),
+                case.stage_codes.join(",")
+            );
+            Ok(true)
+        }
+        Err(e) => {
+            eprintln!("flight replay failed: {e}");
+            Ok(false)
+        }
+    }
+}
+
+fn run_pack_create(args: PackCreateArgs) -> io::Result<bool> {
+    let seed: [u8; 32] = if args.key.is_file() {
+        let bytes = std::fs::read(&args.key)?;
+        bytes
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "key file must be 32 bytes"))?
+    } else {
+        // Generate an owner-held seed from the OS RNG; never printed.
+        let mut seed = [0u8; 32];
+        #[cfg(unix)]
+        {
+            use std::io::Read as _;
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "supply an existing 32-byte key file on this platform",
+            ));
+        }
+        std::fs::write(&args.key, seed)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&args.key, std::fs::Permissions::from_mode(0o600));
+        }
+        eprintln!("created new pack signing key (owner-only); back it up, never share it");
+        seed
+    };
+    let store = Store::open().map_err(io::Error::other)?;
+    let verified = store
+        .verified_lines(&args.network_label)
+        .map_err(io::Error::other)?;
+    if verified.is_empty() {
+        eprintln!("no VERIFIED/STABLE bridges in the store for this network; pack not created");
+        return Ok(false);
+    }
+    let lines: Vec<String> = verified.iter().map(|v| v.raw.clone()).collect();
+    let pack =
+        bridgehop_core::verify::advanced::sign_pack(&seed, unix_now(), &args.network_label, lines);
+    std::fs::write(
+        &args.out,
+        serde_json::to_string_pretty(&pack).unwrap_or_default(),
+    )?;
+    eprintln!(
+        "signed pack with {} verified line(s) written; share narrowly — wide sharing gets bridges blocked",
+        pack.lines.len()
+    );
+    Ok(true)
+}
+
+fn run_pack_verify(args: PackVerifyArgs) -> io::Result<bool> {
+    let text = std::fs::read_to_string(&args.file)?;
+    let pack: bridgehop_core::verify::advanced::SignedPack =
+        serde_json::from_str(&text).map_err(io::Error::other)?;
+    match bridgehop_core::verify::advanced::verify_pack(&pack) {
+        Ok(lines) => {
+            eprintln!(
+                "pack signature valid; created={} network={:?} (trust the signer key out of band)",
+                pack.created_unix, pack.network_label
+            );
+            for line in lines {
+                println!("{line}");
+            }
+            Ok(true)
+        }
+        Err(e) => {
+            eprintln!("pack verification failed: {e}");
+            Ok(false)
+        }
+    }
+}
+
+async fn run_connect(args: ConnectArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::advanced::{run_connect_forwarder, ConnectUpstream};
+    let bind: std::net::SocketAddr = args
+        .bind
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid --bind address"))?;
+    let mut upstreams = Vec::new();
+    for (i, socks) in args.socks.iter().enumerate() {
+        let addr: std::net::SocketAddr = socks
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid --socks address"))?;
+        if !addr.ip().is_loopback() {
+            eprintln!("refusing non-loopback upstream {addr}");
+            return Ok(false);
+        }
+        upstreams.push(ConnectUpstream {
+            label: format!("upstream-{}", i + 1),
+            socks_addr: addr,
+        });
+    }
+    eprintln!(
+        "connect mode: SOCKS forwarder on {bind} -> {} upstream(s), health-checked failover. Ctrl-C to stop.",
+        upstreams.len()
+    );
+    let cancel = CancellationToken::new();
+    let signal = cancel.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        signal.cancel();
+    });
+    run_connect_forwarder(bind, upstreams, cancel).await?;
+    Ok(true)
 }
 
 async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
@@ -723,7 +1003,81 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
             args.workers, args.stop_after
         );
     }
+    // A5 control preflight: a dead local network must mark nothing dead.
+    if args.check_controls {
+        use bridgehop_core::verify::advanced::{check_controls, ControlHosts, ControlVerdict};
+        let hosts = ControlHosts {
+            foreign: args.control_foreign.clone(),
+            domestic: args.control_domestic.clone(),
+        };
+        let controls = check_controls(&hosts, Duration::from_secs(5)).await;
+        eprintln!(
+            "controls: foreign_up={} domestic_up={:?} verdict={:?}",
+            controls.foreign_up, controls.domestic_up, controls.verdict
+        );
+        if controls.verdict == ControlVerdict::LocalNetworkDown {
+            eprintln!("local network down: aborting, no bridge marked dead (local_network_down)");
+            return Ok(false);
+        }
+        if controls.verdict == ControlVerdict::ForeignDownDomesticUp {
+            eprintln!(
+                "warning: foreign control down, domestic up — possible shutdown/allow-list; \
+                 bridge failures may not be the bridges' fault"
+            );
+        }
+    }
+    // Ranking + quarantine (§9.1) from store memory on this network.
+    let mut store = if args.no_store {
+        None
+    } else {
+        match Store::open() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("store unavailable ({e}); continuing without memory");
+                None
+            }
+        }
+    };
+    let bridges = match &store {
+        Some(store) => match store.select_candidates(
+            bridges.clone(),
+            &args.network_label,
+            unix_now(),
+            unix_now() ^ (std::process::id() as u64),
+        ) {
+            Ok(selection) => {
+                for (bridge, state) in &selection.quarantined {
+                    eprintln!(
+                        "quarantined on this network: {} {} ({} consecutive failures, retry after {:?}){}",
+                        bridge.transport.token(),
+                        &bridge.id[..bridge.id.len().min(8)],
+                        state.consecutive_failures,
+                        state.retry_after_unix,
+                        if args.include_quarantined {
+                            " — included by --include-quarantined"
+                        } else {
+                            " — held back"
+                        }
+                    );
+                }
+                let mut ordered = selection.ordered;
+                if args.include_quarantined {
+                    ordered.extend(selection.quarantined.into_iter().map(|(b, _)| b));
+                }
+                ordered
+            }
+            Err(e) => {
+                eprintln!("candidate selection failed ({e}); using input order");
+                bridges
+            }
+        },
+        None => bridges,
+    };
     let candidates: Vec<_> = bridges.into_iter().take(cap).collect();
+    let raw_by_id: std::collections::HashMap<String, String> = candidates
+        .iter()
+        .map(|b| (b.id.clone(), b.raw.clone()))
+        .collect();
     let opts = VerifyOptions {
         tor_path: args.tor.clone(),
         pt_path: args.pt.clone(),
@@ -731,6 +1085,11 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
         network_label: args.network_label.clone(),
         vpn_detected: args.vpn,
         run_id: format!("verify-{}", unix_now()),
+        session_id: args
+            .session
+            .clone()
+            .unwrap_or_else(|| format!("session-{}-{}", unix_now(), std::process::id())),
+        warm_from: args.warm_from.clone(),
         ..Default::default()
     };
     let cancel = CancellationToken::new();
@@ -771,6 +1130,41 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
     while let Some(done) = join.join_next().await {
         if let Ok(Some(record)) = done {
             records.push(record);
+        }
+    }
+    // S5 promotion + persistence + flight export (A3).
+    if let Some(store) = &mut store {
+        for record in records.iter_mut() {
+            if record.verdict.is_verified() {
+                if let Ok(previous) = store.previous_verified(&record.bridge_id) {
+                    if bridgehop_core::verify::advanced::promote_to_stable(record, &previous) {
+                        eprintln!(
+                            "STABLE (S5): {} passed S4 again in a later session",
+                            &record.bridge_id[..record.bridge_id.len().min(8)]
+                        );
+                    }
+                }
+            }
+            if let Some(raw) = raw_by_id.get(&record.bridge_id) {
+                if let Err(e) = store.record_verify(raw, record) {
+                    eprintln!("warning: could not record verify result: {e}");
+                }
+            }
+        }
+    }
+    if let Some(dir) = &args.flight_out {
+        std::fs::create_dir_all(dir)?;
+        for record in &records {
+            let path = dir.join(format!(
+                "flight-{}-{}.json",
+                record.transport,
+                &record.bridge_id[..record.bridge_id.len().min(8)]
+            ));
+            std::fs::write(
+                &path,
+                bridgehop_core::verify::advanced::export_flight(record),
+            )?;
+            eprintln!("flight record: {}", path.display());
         }
     }
     let verified_count = records.iter().filter(|r| r.verdict.is_verified()).count();

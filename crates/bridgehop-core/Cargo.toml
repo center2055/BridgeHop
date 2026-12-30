@@ -35,6 +35,9 @@ sha2 = "0.10"
 # Pure-Rust TLS via the ring provider (no aws-lc-rs C build) — smaller binary, simpler builds.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots = "0.26"
+# Ed25519 for signed offline packs (SPEC A11); pure Rust, no rand needed
+# (keys derive from an owner-held 32-byte seed).
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

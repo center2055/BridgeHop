@@ -124,6 +124,18 @@ fn save(store: &CacheStore) -> std::io::Result<()> {
     }
 }
 
+/// Panic wipe (A12): remove the source cache file. Returns true when a
+/// cache file was present and removed.
+pub fn wipe() -> bool {
+    let path = paths::data_dir().join(CACHE_FILE);
+    std::fs::remove_file(path).is_ok()
+}
+
+/// Cache file path (doctor/diagnostics).
+pub fn cache_path() -> std::path::PathBuf {
+    paths::data_dir().join(CACHE_FILE)
+}
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

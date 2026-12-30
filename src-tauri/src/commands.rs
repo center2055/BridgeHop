@@ -76,7 +76,9 @@ pub async fn start_scan(
                     transport_filter: String::new(),
                     deep,
                 };
-                let _ = store.record_run(&meta, &to_store);
+                if let Err(e) = store.record_run(&meta, &to_store) {
+                    eprintln!("warning: could not record scan history: {e}");
+                }
             }
         })
         .await;
@@ -291,6 +293,169 @@ pub fn open_pt_dir(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn open_pt_dir() -> Result<(), String> {
     Err("Deep verify isn't available on this platform.".to_string())
+}
+
+/// Real-verification parameters sent from the UI (SPEC §13).
+#[derive(Debug, Deserialize)]
+pub struct VerifyRequest {
+    pub lines: Vec<String>,
+    /// Explicit consent to lift the §10 safety caps.
+    #[serde(default)]
+    pub full_scan: bool,
+    #[serde(default)]
+    pub network_label: String,
+    #[serde(default)]
+    pub vpn: bool,
+}
+
+/// Run isolated-Tor verification (S3+S4) over the supplied lines with
+/// §10 safety caps, streaming each record as a `verify-progress` event.
+/// Reuses the run-id cancel registry (D9); records persist to the store
+/// with S5 promotion and quarantine-aware candidate ordering (§9.1).
+/// Desktop only: mobile sandboxes forbid spawning tor/PT clients.
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn start_verify(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: VerifyRequest,
+) -> Result<Vec<bridgehop_core::verify::VerifyRecord>, String> {
+    use bridgehop_core::verify::engine::verify_bridge;
+    use bridgehop_core::verify::VerifyOptions;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let bridges = parse_bridge_lines(request.lines.iter().map(String::as_str));
+    if bridges.is_empty() {
+        return Err("no bridge lines found".to_string());
+    }
+    let full_scan = request.full_scan;
+    let cap = if full_scan { usize::MAX } else { 12 };
+    let network_label = request.network_label.clone();
+
+    // Candidate ordering + quarantine from store memory (best-effort).
+    let bridges = {
+        let label = network_label.clone();
+        tokio::task::spawn_blocking(move || {
+            let ordered = Store::open().ok().and_then(|store| {
+                store
+                    .select_candidates(
+                        bridges.clone(),
+                        &label,
+                        unix_now(),
+                        unix_now() ^ (std::process::id() as u64),
+                    )
+                    .ok()
+                    .map(|sel| sel.ordered)
+            });
+            ordered.unwrap_or(bridges)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+    let candidates: Vec<_> = bridges.into_iter().take(cap).collect();
+    let raw_by_id: std::collections::HashMap<String, String> = candidates
+        .iter()
+        .map(|b| (b.id.clone(), b.raw.clone()))
+        .collect();
+
+    let cancel = CancellationToken::new();
+    let run_id = state.begin(cancel.clone());
+    let opts = VerifyOptions {
+        network_label: network_label.clone(),
+        vpn_detected: request.vpn,
+        run_id: format!("verify-{}", unix_now()),
+        session_id: format!("session-{}-{}", unix_now(), std::process::id()),
+        ..Default::default()
+    };
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(2));
+    let verified = Arc::new(AtomicUsize::new(0));
+    let mut join = tokio::task::JoinSet::new();
+    for (i, bridge) in candidates.into_iter().enumerate() {
+        let opts = opts.clone();
+        let cancel = cancel.clone();
+        let semaphore = semaphore.clone();
+        let verified = verified.clone();
+        let app = app.clone();
+        join.spawn(async move {
+            let _permit = semaphore.acquire().await.ok()?;
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            if !full_scan && verified.load(Ordering::Relaxed) >= 3 {
+                return None;
+            }
+            let record = verify_bridge(&bridge, &opts, &cancel).await;
+            if record.verdict.is_verified() {
+                verified.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = app.emit("verify-progress", &record);
+            Some(record)
+        });
+    }
+    let mut records = Vec::new();
+    while let Some(done) = join.join_next().await {
+        if let Ok(Some(record)) = done {
+            records.push(record);
+        }
+    }
+    state.finish(run_id);
+
+    // Persist with S5 promotion (best-effort; never fail the run).
+    let mut records = records;
+    let to_store = records.clone();
+    let promoted = tokio::task::spawn_blocking(move || {
+        let mut records = to_store;
+        if let Ok(mut store) = Store::open() {
+            for record in records.iter_mut() {
+                if record.verdict.is_verified() {
+                    if let Ok(previous) = store.previous_verified(&record.bridge_id) {
+                        bridgehop_core::verify::advanced::promote_to_stable(record, &previous);
+                    }
+                }
+                if let Some(raw) = raw_by_id.get(&record.bridge_id) {
+                    let _ = store.record_verify(raw, record);
+                }
+            }
+        }
+        records
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    records = promoted;
+    let _ = app.emit("verify-done", records.len());
+    Ok(records)
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+pub async fn start_verify(
+    _app: AppHandle,
+    _state: State<'_, AppState>,
+    _request: VerifyRequest,
+) -> Result<Vec<bridgehop_core::verify::VerifyRecord>, String> {
+    Err("Real verification spawns tor/lyrebird and is desktop-only on this platform.".to_string())
+}
+
+/// Doctor: what this machine can actually run (A12).
+#[tauri::command]
+pub fn doctor() -> bridgehop_core::verify::engine::DoctorReport {
+    bridgehop_core::verify::engine::doctor(&bridgehop_core::verify::VerifyOptions::default())
+}
+
+/// VERIFIED/STABLE lines only, with test time and network label (§13).
+#[tauri::command]
+pub async fn verified_lines(
+    network_label: String,
+) -> Result<Vec<bridgehop_core::store::VerifiedLine>, String> {
+    tokio::task::spawn_blocking(move || {
+        let store = Store::open().map_err(|e| e.to_string())?;
+        store
+            .verified_lines(&network_label)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn unix_now() -> u64 {

@@ -4,7 +4,8 @@
     "library": "Library",
     "history": "History",
     "settings": "Settings",
-    "about": "About"
+    "about": "About",
+    "verify": "Verify"
   },
   "app": {
     "tagline": "bridge scanner"
@@ -179,5 +180,55 @@
     "body": "A newer version is available. Open the download page to get it.",
     "download": "Update",
     "later": "Later"
+  },
+  "verify": {
+    "title": "Real verification",
+    "subtitle": "An isolated Tor bootstraps through one bridge and moves real data. VERIFIED means S4 data passed — nothing less.",
+    "mobileNote": "Real verification spawns tor/lyrebird, which mobile sandboxes forbid. Use the desktop app or the Termux autopilot on this phone.",
+    "doctor": "Doctor",
+    "notFound": "not found",
+    "canVerify": "can verify (S3/S4)",
+    "cannotVerify": "cannot verify yet",
+    "bridgeLines": "Bridge lines",
+    "placeholder": "Paste bridge lines, one per line",
+    "networkLabel": "Network label (stays on this device)",
+    "networkHint": "e.g. home, mobile-data",
+    "vpn": "VPN/proxy is active (results not representative)",
+    "fullScan": "Test the whole list (lifts safety caps; visible to your network provider)",
+    "safetyNote": "Default safety caps: at most 12 candidates, 2 at a time, stop after 3 VERIFIED. Each real test downloads directory data through the bridge.",
+    "runBtn": "Verify bridges",
+    "running": "Verifying…",
+    "notVerified": "not verified",
+    "bootstrap": "bootstrap",
+    "cold": "cold",
+    "warm": "warm",
+    "verifiedTitle": "Verified bridges",
+    "copyVerified": "Copy verified only",
+    "copied": "Copied",
+    "verifiedNote": "Only VERIFIED/STABLE bridges, with test time and network label. Share narrowly — wide sharing gets bridges blocked.",
+    "msg": {
+      "addOne": "Add at least one bridge line."
+    },
+    "stage": {
+      "S0": "parse",
+      "S1": "reachable",
+      "S2": "handshake",
+      "S2L": "link",
+      "S3": "bootstrap",
+      "S4": "data",
+      "S5": "stable"
+    },
+    "explain": {
+      "verified": "Real data moved over a circuit through this bridge. It works on this network, now.",
+      "stable": "Passed again in a later session. Stable on this network.",
+      "bootstrapped": "Tor bootstrapped through this bridge but data failed. Not verified — try another transport.",
+      "dataStall": "Data stalled ({code}). Likely throttling or a volume cut. Try another transport.",
+      "bootstrapStall": "Bootstrap stalled ({code}). The bridge or its front may be blocked or down. Try a fresh bridge.",
+      "ptMissing": "tor or lyrebird was not found, so the real test could not run. Install them or place them in the pt folder.",
+      "fingerprint": "The circuit first hop is not the bridge in this line. Do not trust this line.",
+      "cancelled": "Cancelled. This says nothing about the bridge.",
+      "networkDown": "Your local network appears down; nothing was marked dead.",
+      "generic": "Failed ({code}). Try another bridge or transport."
+    }
   }
 }

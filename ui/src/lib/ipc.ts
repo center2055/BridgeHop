@@ -229,3 +229,86 @@ export function onScanProgress(callback: (result: ScanResult) => void): Promise<
 export function onScanDone(callback: (count: number) => void): Promise<UnlistenFn> {
   return listen<number>('scan-done', (event) => callback(event.payload));
 }
+
+/** Mirrors core `verify::VerifyRecord` (SPEC §7.4). */
+export interface StageRecord {
+  stage: string;
+  status: string;
+  duration_ms: number;
+  failure?: string | null;
+  diagnostic: string;
+}
+
+export interface VerifyRecord {
+  bridge_id: string;
+  transport: string;
+  run_id: string;
+  verdict: string;
+  highest_stage: string | null;
+  failure: string | null;
+  stages: StageRecord[];
+  cold: boolean;
+  bootstrap_percent: number;
+  bootstrap_ms: number | null;
+  first_byte_ms: number | null;
+  throughput_bps: number | null;
+  bytes: number;
+  network_label: string;
+  vpn_detected: boolean;
+  representative: boolean;
+  timestamp_unix: number;
+  session_id: string;
+  flight: string[];
+}
+
+export interface DoctorReport {
+  bridgehop_version: string;
+  tor_path: string | null;
+  pt_path: string | null;
+  can_verify: boolean;
+  notes: string[];
+  data_dir: string;
+  store_present: boolean;
+  source_cache_present: boolean;
+  verify_transports: string[];
+}
+
+export interface VerifiedLine {
+  raw: string;
+  transport: string;
+  verdict: string;
+  network_label: string;
+  tested_unix: number;
+}
+
+/** Start real verification (S3+S4) with safety caps; streams verify-progress. */
+export async function startVerify(request: {
+  lines: string[];
+  fullScan?: boolean;
+  networkLabel?: string;
+  vpn?: boolean;
+}): Promise<VerifyRecord[]> {
+  return invoke<VerifyRecord[]>('start_verify', {
+    request: {
+      lines: request.lines,
+      full_scan: request.fullScan ?? false,
+      network_label: request.networkLabel ?? '',
+      vpn: request.vpn ?? false
+    }
+  });
+}
+
+export async function doctor(): Promise<DoctorReport> {
+  return invoke<DoctorReport>('doctor');
+}
+
+/** VERIFIED/STABLE lines only, with test time and network label. */
+export async function verifiedLines(networkLabel = ''): Promise<VerifiedLine[]> {
+  return invoke<VerifiedLine[]>('verified_lines', { networkLabel });
+}
+
+export function onVerifyProgress(
+  callback: (record: VerifyRecord) => void
+): Promise<UnlistenFn> {
+  return listen<VerifyRecord>('verify-progress', (event) => callback(event.payload));
+}

@@ -4,7 +4,8 @@
     "library": "Bibliothèque",
     "history": "Historique",
     "settings": "Paramètres",
-    "about": "À propos"
+    "about": "À propos",
+    "verify": "Vérifier"
   },
   "app": {
     "tagline": "scanner de ponts"
@@ -179,5 +180,55 @@
     "body": "Une version plus récente est disponible. Ouvrez la page de téléchargement pour l’obtenir.",
     "download": "Mettre à jour",
     "later": "Plus tard"
+  },
+  "verify": {
+    "title": "Vérification réelle",
+    "subtitle": "Un Tor isolé démarre via un seul pont et transfère de vraies données. VERIFIED signifie S4 réussi — rien de moins.",
+    "mobileNote": "La vérification réelle lance tor/lyrebird, interdit par le sandbox mobile. Utilisez le bureau ou Termux sur ce téléphone.",
+    "doctor": "Doctor",
+    "notFound": "introuvable",
+    "canVerify": "peut vérifier (S3/S4)",
+    "cannotVerify": "ne peut pas encore vérifier",
+    "bridgeLines": "Lignes de pont",
+    "placeholder": "Collez les lignes, une par ligne",
+    "networkLabel": "Étiquette réseau (reste sur cet appareil)",
+    "networkHint": "ex. maison, mobile",
+    "vpn": "VPN/proxy actif (résultats non représentatifs)",
+    "fullScan": "Tester toute la liste (limites levées ; visible par votre fournisseur)",
+    "safetyNote": "Limites par défaut : 12 candidats max, 2 à la fois, arrêt après 3 VERIFIED. Chaque test télécharge les données d’annuaire via le pont.",
+    "runBtn": "Vérifier les ponts",
+    "running": "Vérification…",
+    "notVerified": "non vérifié",
+    "bootstrap": "bootstrap",
+    "cold": "froid",
+    "warm": "chaud",
+    "verifiedTitle": "Ponts vérifiés",
+    "copyVerified": "Copier les vérifiés seulement",
+    "copied": "Copié",
+    "verifiedNote": "Uniquement VERIFIED/STABLE, avec heure de test et étiquette réseau. Partagez étroitement — un partage large fait bloquer les ponts.",
+    "msg": {
+      "addOne": "Ajoutez au moins une ligne de pont."
+    },
+    "stage": {
+      "S0": "analyse",
+      "S1": "joignable",
+      "S2": "handshake",
+      "S2L": "lien",
+      "S3": "bootstrap",
+      "S4": "données",
+      "S5": "stable"
+    },
+    "explain": {
+      "verified": "De vraies données ont traversé un circuit via ce pont. Il fonctionne sur ce réseau, maintenant.",
+      "stable": "Réussi à nouveau dans une session ultérieure. Stable sur ce réseau.",
+      "bootstrapped": "Tor a démarré via ce pont mais les données ont échoué. Non vérifié — essayez un autre transport.",
+      "dataStall": "Données bloquées ({code}). Probablement bridage ou coupure de volume. Essayez un autre transport.",
+      "bootstrapStall": "Bootstrap bloqué ({code}). Le pont ou son front est peut-être bloqué ou éteint. Prenez un pont frais.",
+      "ptMissing": "tor ou lyrebird introuvable ; le test réel n’a pas pu tourner. Installez-les ou placez-les dans le dossier pt.",
+      "fingerprint": "Le premier saut du circuit n’est pas le pont de cette ligne. Ne faites pas confiance à cette ligne.",
+      "cancelled": "Annulé. Cela ne dit rien sur le pont.",
+      "networkDown": "Votre réseau local semble coupé ; rien n’a été marqué mort.",
+      "generic": "Échec ({code}). Essayez un autre pont ou transport."
+    }
   }
 }

@@ -259,6 +259,22 @@ async fn run_isolated(
         }
         _ => None,
     };
+    // Warm re-check (T9): copy cached directory data only, never state.
+    if let Some(warm_src) = &opts.warm_from {
+        match super::advanced::copy_warm_cache(warm_src, &dir) {
+            Ok(copied) => {
+                record.cold = copied.is_empty();
+                record.log(format!(
+                    "warm re-check: copied {} cached directory file(s); timings not comparable to cold",
+                    copied.len()
+                ));
+            }
+            Err(e) => {
+                record.log(format!("warm cache copy failed ({e}); continuing cold"));
+                record.cold = true;
+            }
+        }
+    }
     let torrc = build_torrc(
         &dir,
         bridge,
@@ -477,6 +493,18 @@ async fn drive_tor(
                     last_tag.clone()
                 },
             };
+            // S2 evidence stands even when bootstrap later stalls: an
+            // ORCONN CONNECTED through the PT is a real client handshake
+            // (proven in the hermetic lab, docs/VERIFICATION.md).
+            if orconn_connected && pt_transports(&bridge.transport).is_some() {
+                ev.record(StageRecord::new(
+                    Stage::Handshake,
+                    StageStatus::Passed,
+                    bootstrap_started.elapsed().as_millis() as u64,
+                    None,
+                    "ORCONN CONNECTED through PT before bootstrap stall",
+                ));
+            }
             ev.record(StageRecord::new(
                 Stage::Bootstrap,
                 StageStatus::TimedOut,
@@ -671,6 +699,12 @@ pub struct DoctorReport {
     pub pt_path: Option<String>,
     pub can_verify: bool,
     pub notes: Vec<String>,
+    /// Data directory (store + source cache live here).
+    pub data_dir: String,
+    pub store_present: bool,
+    pub source_cache_present: bool,
+    /// Transports with a real client path in this build (D25 summary).
+    pub verify_transports: Vec<String>,
 }
 
 pub fn doctor(opts: &VerifyOptions) -> DoctorReport {
@@ -690,11 +724,29 @@ pub fn doctor(opts: &VerifyOptions) -> DoctorReport {
     if opts.vpn_detected {
         notes.push("VPN/proxy flagged: results are not representative of the local ISP".into());
     }
+    let data_dir = crate::paths::data_dir();
     DoctorReport {
         bridgehop_version: env!("CARGO_PKG_VERSION").to_string(),
         can_verify: tor.is_some(),
         tor_path: tor.map(|p| p.to_string_lossy().to_string()),
         pt_path: pt.map(|p| p.to_string_lossy().to_string()),
         notes,
+        store_present: data_dir.join("bridgehop.db").is_file(),
+        source_cache_present: crate::sources::cache::cache_path().is_file(),
+        data_dir: data_dir.to_string_lossy().to_string(),
+        verify_transports: [
+            "vanilla",
+            "obfs4",
+            "webtunnel",
+            "snowflake",
+            "meek_lite",
+            "meek",
+            "meek_azure",
+            "conjure",
+            "dnstt",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
     }
 }

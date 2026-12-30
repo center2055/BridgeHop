@@ -97,7 +97,10 @@ pub fn run() {
             commands::slipnet_uri,
             commands::deep_status,
             commands::open_external,
-            commands::open_pt_dir
+            commands::open_pt_dir,
+            commands::start_verify,
+            commands::doctor,
+            commands::verified_lines
         ])
         .run(tauri::generate_context!())
         .expect("error while running BridgeHop");

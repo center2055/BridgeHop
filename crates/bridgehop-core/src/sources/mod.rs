@@ -6,7 +6,7 @@
 //! transport plus the built-in pools.
 
 pub mod builtin;
-mod cache;
+pub mod cache;
 
 use std::collections::HashSet;
 use std::time::Duration;

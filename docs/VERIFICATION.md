@@ -84,3 +84,31 @@ them needs `--full-scan` consent.
   direct egress; on the owner's phone/Iran network it is
   HARDWARE-PENDING. Nothing in this repository claims a bridge VERIFIED
   until such a run is recorded with its flight record.
+
+## P4/P5 additions
+
+- **S5 STABLE**: a fresh S4 pass is promoted only when an earlier
+  VERIFIED/STABLE pass exists ≥10 minutes before, from a different
+  session, on the same network label (`verify::advanced::promote_to_stable`,
+  store-backed in CLI and app). Warm re-checks copy only allowlisted
+  cached consensus/descriptor files into the fresh DataDirectory —
+  never `state`, keys or cookies (T9); cold/warm timings are labelled
+  and never compared.
+- **Flight recorder (A3)**: `verify --flight-out DIR` writes redacted
+  `bridgehop-flight/1` JSON; `flight-replay FILE` recomputes the verdict
+  from stage evidence and rejects tampered claims.
+- **Controls (A5)**: editable foreign/domestic control hosts in
+  `doctor --check-controls` and `verify --check-controls`; a dead local
+  network aborts the run and marks nothing dead.
+- **Hermetic lab (G4, REAL-PT, loopback)**: a real unpublished obfs4
+  bridge (tor 0.4.9.18 + lyrebird server transport on 127.0.0.1,
+  `PublishServerDescriptor 0`) was verified with this engine on
+  2026-12-30. Correct cert: `ORCONN CONNECTED` to the bridge
+  fingerprint, handshake_done, onehop_create, consensus requested and
+  loading (30%), then `bootstrap_stall(30,loading_status)` because the
+  bridge itself cannot fetch a consensus through this environment's
+  proxy-only egress — verdict **HANDSHAKE_OK (S2)**, honestly not
+  VERIFIED. Wrong cert: `FAILED bootstrap_stall(2,conn_done_pt)`, no
+  ORCONN. Flight replay of the lab record: consistent. A full S4 in
+  the lab needs directory data the environment cannot supply, so G4
+  remains PARTIAL and G7 UNVERIFIED.

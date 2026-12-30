@@ -4,7 +4,8 @@
     "library": "库",
     "history": "历史记录",
     "settings": "设置",
-    "about": "关于"
+    "about": "关于",
+    "verify": "真实验证"
   },
   "app": {
     "tagline": "网桥扫描器"
@@ -179,5 +180,55 @@
     "body": "有更新的版本可用。打开下载页面获取。",
     "download": "更新",
     "later": "稍后"
+  },
+  "verify": {
+    "title": "真实验证",
+    "subtitle": "隔离的 Tor 通过单个网桥启动并传输真实数据。VERIFIED 表示 S4 数据通过——绝不降低标准。",
+    "mobileNote": "真实验证会启动 tor/lyrebird，移动沙盒禁止这样做。请使用桌面版或本机上的 Termux。",
+    "doctor": "诊断",
+    "notFound": "未找到",
+    "canVerify": "可以验证 (S3/S4)",
+    "cannotVerify": "尚不能验证",
+    "bridgeLines": "网桥行",
+    "placeholder": "粘贴网桥行，每行一条",
+    "networkLabel": "网络标签（仅保留在本机）",
+    "networkHint": "例如：家里、移动数据",
+    "vpn": "VPN/代理已启用（结果不具代表性）",
+    "fullScan": "测试整个列表（解除安全上限；网络提供商可见）",
+    "safetyNote": "默认安全上限：最多 12 个候选、同时 2 个、3 个 VERIFIED 后停止。每次真实测试都会通过网桥下载目录数据。",
+    "runBtn": "验证网桥",
+    "running": "验证中…",
+    "notVerified": "未验证",
+    "bootstrap": "bootstrap",
+    "cold": "冷启动",
+    "warm": "热启动",
+    "verifiedTitle": "已验证网桥",
+    "copyVerified": "仅复制已验证",
+    "copied": "已复制",
+    "verifiedNote": "仅 VERIFIED/STABLE，附测试时间和网络标签。请小范围分享——广泛分享会使网桥被封。",
+    "msg": {
+      "addOne": "请至少添加一条网桥行。"
+    },
+    "stage": {
+      "S0": "解析",
+      "S1": "可达",
+      "S2": "握手",
+      "S2L": "链路",
+      "S3": "bootstrap",
+      "S4": "数据",
+      "S5": "稳定"
+    },
+    "explain": {
+      "verified": "真实数据已通过电路经此网桥传输。它现在在此网络上可用。",
+      "stable": "在之后的会话中再次通过。在此网络上稳定。",
+      "bootstrapped": "Tor 已通过此网桥启动，但数据失败。未验证——请尝试其他传输方式。",
+      "dataStall": "数据停滞（{code}）。可能是限速或流量切断。请尝试其他传输方式。",
+      "bootstrapStall": "bootstrap 停滞（{code}）。网桥或其 front 可能被封或已停机。请获取新网桥。",
+      "ptMissing": "未找到 tor 或 lyrebird，真实测试无法运行。请安装或放入 pt 文件夹。",
+      "fingerprint": "电路第一跳不是此行中的网桥。不要信任此行。",
+      "cancelled": "已取消。这不能说明网桥的任何情况。",
+      "networkDown": "本地网络似乎已断开；没有任何网桥被标记为失效。",
+      "generic": "失败（{code}）。请尝试其他网桥或传输方式。"
+    }
   }
 }

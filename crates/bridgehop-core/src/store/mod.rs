@@ -63,6 +63,31 @@ CREATE TABLE IF NOT EXISTS scan_result (
 
 CREATE INDEX IF NOT EXISTS ix_result_bridge ON scan_result(bridge_id, ts_unix);
 CREATE INDEX IF NOT EXISTS ix_result_run ON scan_result(run_id);
+
+-- v3 (P4): isolated-Tor verification records + per-network memory.
+-- record_json is the redacted VerifyRecord (flight timeline included);
+-- raw is kept only so VERIFIED lines can be exported by explicit action.
+CREATE TABLE IF NOT EXISTS verify_record (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    bridge_id        TEXT NOT NULL,
+    raw              TEXT NOT NULL,
+    transport        TEXT NOT NULL,
+    verdict          TEXT NOT NULL,
+    highest_stage    TEXT,
+    failure          TEXT,
+    cold             INTEGER NOT NULL DEFAULT 1,
+    network_label    TEXT NOT NULL DEFAULT '',
+    vpn_detected     INTEGER NOT NULL DEFAULT 0,
+    representative   INTEGER NOT NULL DEFAULT 1,
+    bootstrap_percent INTEGER NOT NULL DEFAULT 0,
+    bytes            INTEGER NOT NULL DEFAULT 0,
+    throughput_bps   INTEGER,
+    run_id           TEXT NOT NULL DEFAULT '',
+    session_id       TEXT NOT NULL DEFAULT '',
+    ts_unix          INTEGER NOT NULL,
+    record_json      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_verify_bridge ON verify_record(bridge_id, network_label, ts_unix);
 "#;
 
 /// Metadata describing a scan run being recorded.
@@ -116,9 +141,35 @@ pub struct Reliability {
     pub last_unix: u64,
 }
 
+/// Quarantine state for one bridge on one network (SPEC §9.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuarantineState {
+    pub consecutive_failures: u32,
+    pub retry_after_unix: Option<u64>,
+    pub quarantined: bool,
+}
+
+/// Candidate ordering result: testable bridges in ranked order, plus the
+/// quarantined ones held back on this network.
+pub struct CandidateSelection {
+    pub ordered: Vec<crate::model::Bridge>,
+    pub quarantined: Vec<(crate::model::Bridge, QuarantineState)>,
+}
+
+/// A VERIFIED/STABLE bridge line with its evidence context (§13).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifiedLine {
+    pub raw: String,
+    pub transport: String,
+    pub verdict: String,
+    pub network_label: String,
+    pub tested_unix: u64,
+}
+
 /// The SQLite-backed store.
 pub struct Store {
     conn: Connection,
+    path: Option<std::path::PathBuf>,
 }
 
 impl Store {
@@ -130,19 +181,35 @@ impl Store {
 
     /// Open (and migrate) the database at a specific path.
     pub fn open_at(path: impl AsRef<std::path::Path>) -> Result<Store> {
-        let conn = Connection::open(path)?;
-        Self::init(conn)
+        let path = path.as_ref().to_path_buf();
+        // D11: back up a pre-v3 database file before migrating it.
+        if path.is_file() {
+            if let Ok(existing) = Connection::open(&path) {
+                let version: i64 = existing
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap_or(0);
+                drop(existing);
+                if version < 3 {
+                    let backup = path.with_extension(format!("db.bak-v{version}"));
+                    if !backup.exists() {
+                        let _ = std::fs::copy(&path, &backup);
+                    }
+                }
+            }
+        }
+        let conn = Connection::open(&path)?;
+        Self::init(conn, Some(path))
     }
 
     /// Open an in-memory database (used in tests).
     pub fn open_in_memory() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(conn, None)
     }
 
     /// Apply pragmas, schema and additive migrations (D11). Migrations only
     /// ever add columns/tables — user data is never dropped.
-    fn init(conn: Connection) -> Result<Store> {
+    fn init(conn: Connection, path: Option<std::path::PathBuf>) -> Result<Store> {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON; \
              PRAGMA journal_mode = WAL; \
@@ -163,14 +230,52 @@ impl Store {
                 ))?;
             }
         }
-        conn.execute_batch("PRAGMA user_version = 2;")?;
-        Ok(Store { conn })
+        // v2 -> v3: per-network labels on scan runs/results (verify_record
+        // table itself is created by SCHEMA above). Additive only.
+        for (table, column, decl) in [
+            ("scan_run", "network_label", "TEXT NOT NULL DEFAULT ''"),
+            ("scan_result", "network_label", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            if !cols.iter().any(|c| c == column) {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+            }
+        }
+        conn.execute_batch("PRAGMA user_version = 3;")?;
+        Ok(Store { conn, path })
+    }
+
+    /// Schema version of the opened database (for doctor/diagnostics).
+    pub fn schema_version(&self) -> i64 {
+        self.conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    /// Database file path, when file-backed.
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
     }
 
     /// Delete all recorded scans (runs, results, and bridges), resetting history and reliability.
     pub fn clear(&mut self) -> Result<()> {
-        self.conn
-            .execute_batch("DELETE FROM scan_result; DELETE FROM scan_run; DELETE FROM bridge;")?;
+        self.conn.execute_batch(
+            "DELETE FROM verify_record; DELETE FROM scan_result; \
+             DELETE FROM scan_run; DELETE FROM bridge;",
+        )?;
+        Ok(())
+    }
+
+    /// Panic wipe (A12): delete every recorded bridge, scan and verify
+    /// record, then VACUUM so freed pages do not linger in the file.
+    /// Source-cache files are wiped by the caller (see sources::cache).
+    pub fn panic_wipe(&mut self) -> Result<()> {
+        self.clear()?;
+        self.conn.execute_batch("VACUUM;")?;
         Ok(())
     }
 
@@ -328,10 +433,192 @@ impl Store {
     /// Remove a single bridge and all its recorded scan results from the library.
     pub fn delete_bridge(&mut self, id: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM verify_record WHERE bridge_id = ?1",
+            params![id],
+        )?;
         tx.execute("DELETE FROM scan_result WHERE bridge_id = ?1", params![id])?;
         tx.execute("DELETE FROM bridge WHERE id = ?1", params![id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Persist one isolated-Tor verification record (P4). Cancelled
+    /// records are stored for the flight history but excluded from every
+    /// statistic/quarantine computation below (D13).
+    pub fn record_verify(
+        &mut self,
+        raw: &str,
+        record: &crate::verify::VerifyRecord,
+    ) -> Result<i64> {
+        let json = serde_json::to_string(record).unwrap_or_default();
+        self.conn.execute(
+            "INSERT INTO verify_record (bridge_id, raw, transport, verdict, highest_stage, \
+             failure, cold, network_label, vpn_detected, representative, bootstrap_percent, \
+             bytes, throughput_bps, run_id, session_id, ts_unix, record_json) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                record.bridge_id,
+                raw,
+                record.transport,
+                record.verdict.label(),
+                record.highest_stage,
+                record.failure,
+                record.cold as i64,
+                record.network_label,
+                record.vpn_detected as i64,
+                record.representative as i64,
+                record.bootstrap_percent as i64,
+                i64::try_from(record.bytes).unwrap_or(i64::MAX),
+                record
+                    .throughput_bps
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                record.run_id,
+                record.session_id,
+                i64::try_from(record.timestamp_unix).unwrap_or(i64::MAX),
+                json,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Earlier VERIFIED/STABLE passes for a bridge (S5 promotion input).
+    pub fn previous_verified(
+        &self,
+        bridge_id: &str,
+    ) -> Result<Vec<crate::verify::advanced::PreviousVerified>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ts_unix, session_id, network_label FROM verify_record \
+             WHERE bridge_id = ?1 AND verdict IN ('VERIFIED','STABLE') \
+             ORDER BY ts_unix DESC LIMIT 20",
+        )?;
+        let rows = stmt.query_map(params![bridge_id], |row| {
+            Ok(crate::verify::advanced::PreviousVerified {
+                timestamp_unix: row.get::<_, i64>(0)? as u64,
+                session_id: row.get(1)?,
+                network_label: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Quarantine state for one bridge on one network (§9.1): consecutive
+    /// real failures (cancelled/unsupported/invalid excluded; a VERIFIED
+    /// or STABLE pass resets and releases), and the earliest retry time.
+    pub fn quarantine_state(
+        &self,
+        bridge_id: &str,
+        network_label: &str,
+        now_unix: u64,
+    ) -> Result<QuarantineState> {
+        let mut stmt = self.conn.prepare(
+            "SELECT verdict, ts_unix FROM verify_record \
+             WHERE bridge_id = ?1 AND network_label = ?2 \
+             AND verdict NOT IN ('CANCELLED','UNSUPPORTED','INVALID_CONFIG','UNTESTED') \
+             ORDER BY ts_unix DESC, id DESC LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![bridge_id, network_label], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+        let mut consecutive_failures = 0u32;
+        let mut last_failure_unix = None;
+        for row in rows {
+            let (verdict, ts) = row?;
+            if verdict == "VERIFIED" || verdict == "STABLE" {
+                break;
+            }
+            consecutive_failures += 1;
+            if last_failure_unix.is_none() {
+                last_failure_unix = Some(ts);
+            }
+        }
+        let retry_after_unix = match (
+            crate::verify::ranking::quarantine_retry_delay_secs(consecutive_failures),
+            last_failure_unix,
+        ) {
+            (Some(delay), Some(last)) => Some(last.saturating_add(delay)),
+            _ => None,
+        };
+        Ok(QuarantineState {
+            consecutive_failures,
+            retry_after_unix,
+            quarantined: retry_after_unix.is_some_and(|t| now_unix < t),
+        })
+    }
+
+    /// Order verify candidates (§9.1): quarantined bridges on this
+    /// network are separated out; the rest are Thompson-sampled from
+    /// their decay-weighted verify history on this network, with the
+    /// Iran starting order as tie-break for unseen bridges.
+    pub fn select_candidates(
+        &self,
+        bridges: Vec<crate::model::Bridge>,
+        network_label: &str,
+        now_unix: u64,
+        seed: u64,
+    ) -> Result<CandidateSelection> {
+        use crate::verify::ranking::{beta_posterior, iran_starting_rank, Outcome, Rng};
+        let mut rng = Rng::new(seed);
+        let mut scored: Vec<(f64, u8, crate::model::Bridge)> = Vec::new();
+        let mut quarantined = Vec::new();
+        for bridge in bridges {
+            let state = self.quarantine_state(&bridge.id, network_label, now_unix)?;
+            if state.quarantined {
+                quarantined.push((bridge, state));
+                continue;
+            }
+            let mut stmt = self.conn.prepare(
+                "SELECT verdict, ts_unix FROM verify_record \
+                 WHERE bridge_id = ?1 AND network_label = ?2 AND representative = 1 \
+                 AND verdict NOT IN ('CANCELLED','UNSUPPORTED','INVALID_CONFIG','UNTESTED')",
+            )?;
+            let rows = stmt.query_map(params![bridge.id, network_label], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+            })?;
+            let mut outcomes = Vec::new();
+            for row in rows {
+                let (verdict, ts) = row?;
+                outcomes.push(Outcome {
+                    success: verdict == "VERIFIED" || verdict == "STABLE",
+                    age_hours: now_unix.saturating_sub(ts) as f64 / 3600.0,
+                });
+            }
+            drop(stmt);
+            let (alpha, beta) = beta_posterior(&outcomes);
+            let score = rng.sample_beta(alpha, beta);
+            scored.push((score, iran_starting_rank(bridge.transport.token()), bridge));
+        }
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        Ok(CandidateSelection {
+            ordered: scored.into_iter().map(|(_, _, b)| b).collect(),
+            quarantined,
+        })
+    }
+
+    /// Latest VERIFIED/STABLE line per bridge on a network (§13 export
+    /// default: verified only, with test time and network label).
+    pub fn verified_lines(&self, network_label: &str) -> Result<Vec<VerifiedLine>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT raw, transport, verdict, network_label, MAX(ts_unix) \
+             FROM verify_record \
+             WHERE verdict IN ('VERIFIED','STABLE') \
+             AND (?1 = '' OR network_label = ?1) \
+             GROUP BY bridge_id ORDER BY MAX(ts_unix) DESC",
+        )?;
+        let rows = stmt.query_map(params![network_label], |row| {
+            Ok(VerifiedLine {
+                raw: row.get(0)?,
+                transport: row.get(1)?,
+                verdict: row.get(2)?,
+                network_label: row.get(3)?,
+                tested_unix: row.get::<_, i64>(4)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Per-bridge reliability leaderboard (the Library), ranked by Wilson lower
@@ -615,5 +902,127 @@ mod tests {
 
         store.delete_bridge("abc123").unwrap();
         assert!(store.reliability(10).unwrap().is_empty());
+    }
+
+    fn verify_record(
+        bridge: &crate::model::Bridge,
+        verdict: crate::verify::VerifyVerdict,
+        ts: u64,
+        session: &str,
+        network: &str,
+    ) -> crate::verify::VerifyRecord {
+        let opts = crate::verify::VerifyOptions {
+            network_label: network.into(),
+            session_id: session.into(),
+            run_id: "run-1".into(),
+            ..Default::default()
+        };
+        let mut record = crate::verify::VerifyRecord::new(bridge, &opts);
+        record.verdict = verdict;
+        record.timestamp_unix = ts;
+        record
+    }
+
+    #[test]
+    fn verify_records_quarantine_selection_and_verified_lines() {
+        use crate::verify::VerifyVerdict::*;
+        let mut store = Store::open_in_memory().unwrap();
+        assert_eq!(store.schema_version(), 3);
+        let bridge = parse_bridge_line(
+            "obfs4 1.2.3.4:443 A7E7616C91B2FD83005B986A816EE9365F1360F4 cert=abc iat-mode=0",
+        )
+        .unwrap();
+        // Three real failures on "home" -> quarantined for 30 min (§9.1);
+        // a cancelled record in between does not count (D13).
+        for (verdict, ts) in [
+            (Failed, 1_000),
+            (Cancelled, 1_100),
+            (Failed, 1_200),
+            (Failed, 1_300),
+        ] {
+            let r = verify_record(&bridge, verdict, ts, "s1", "home");
+            store.record_verify(&bridge.raw, &r).unwrap();
+        }
+        let state = store.quarantine_state(&bridge.id, "home", 1_400).unwrap();
+        assert_eq!(state.consecutive_failures, 3);
+        assert!(state.quarantined);
+        assert_eq!(state.retry_after_unix, Some(1_300 + 1800));
+        // Per-network memory: another network is not quarantined.
+        assert!(
+            !store
+                .quarantine_state(&bridge.id, "cafe", 1_400)
+                .unwrap()
+                .quarantined
+        );
+        // Selection holds it back on home, orders it on cafe.
+        let sel = store
+            .select_candidates(vec![bridge.clone()], "home", 1_400, 42)
+            .unwrap();
+        assert!(sel.ordered.is_empty());
+        assert_eq!(sel.quarantined.len(), 1);
+        let sel = store
+            .select_candidates(vec![bridge.clone()], "cafe", 1_400, 42)
+            .unwrap();
+        assert_eq!(sel.ordered.len(), 1);
+        // After the retry delay it is testable again; a VERIFIED pass
+        // releases quarantine and feeds S5 + verified export.
+        assert!(
+            !store
+                .quarantine_state(&bridge.id, "home", 3_101)
+                .unwrap()
+                .quarantined
+        );
+        let r = verify_record(&bridge, Verified, 3_200, "s2", "home");
+        store.record_verify(&bridge.raw, &r).unwrap();
+        let state = store.quarantine_state(&bridge.id, "home", 3_300).unwrap();
+        assert_eq!(state.consecutive_failures, 0);
+        assert!(!state.quarantined);
+        let prev = store.previous_verified(&bridge.id).unwrap();
+        assert_eq!(prev.len(), 1);
+        assert_eq!(prev[0].session_id, "s2");
+        let lines = store.verified_lines("home").unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].verdict, "VERIFIED");
+        assert_eq!(lines[0].tested_unix, 3_200);
+        assert!(store.verified_lines("cafe").unwrap().is_empty());
+        // Panic wipe removes verify history too.
+        store.panic_wipe().unwrap();
+        assert!(store.verified_lines("").unwrap().is_empty());
+        assert!(store.previous_verified(&bridge.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_from_v2_file_backs_up_and_preserves_data() {
+        let dir = std::env::temp_dir().join(format!("bh-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bridgehop.db");
+        {
+            // Simulate a v2 database with user data.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bridge (id TEXT PRIMARY KEY, raw TEXT NOT NULL, \
+                 transport TEXT NOT NULL, host TEXT, port INTEGER, fingerprint TEXT, \
+                 front_host TEXT, params_json TEXT, country TEXT, asn INTEGER, \
+                 as_org TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, \
+                 source TEXT, label TEXT); \
+                 INSERT INTO bridge (id, raw, transport, first_seen, last_seen) \
+                 VALUES ('x', 'obfs4 1.2.3.4:443 cert=abc', 'obfs4', 1, 2); \
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let store = Store::open_at(&path).unwrap();
+        assert_eq!(store.schema_version(), 3);
+        assert!(
+            dir.join("bridgehop.db.bak-v2").is_file(),
+            "pre-migration backup"
+        );
+        let count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM bridge", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "user data preserved, never dropped");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

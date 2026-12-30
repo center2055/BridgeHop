@@ -73,3 +73,32 @@ NOT-PRESENT (code/feature absent in this tree), BLOCKED, HARDWARE-PENDING.
 | G7 | UNVERIFIED | live S4 attempted with real tor/lyrebird; environment egress is HTTP-proxy-only, bridges cannot complete (evidence docs/VERIFICATION.md) | flight records summarized there |
 | G9 | This file; every row has evidence or a stated blocker |
 | G8 | HARDWARE-PENDING | phone/Termux/Iran run not done; exact steps in docs/TERMUX.md |
+
+## P4/P5 sweep (2026-12-30, supersedes rows above where they conflict)
+
+| ID | Status | Evidence |
+|---|---|---|
+| D9 | PARTIAL | run-id registry reused by scan **and** verify; verify-progress events carry the record (run_id inside). UI mount-restore still open; app crate NOT RUN locally (gdk-3.0 absent) |
+| D11 | PARTIAL→FIXED (feasible) | schema v3 additive + pre-migration file backup (`bridgehop.db.bak-v2`) + migration test preserving user data; WAL/FK/busy_timeout. General transactional framework still open |
+| D17 | PARTIAL | batched progress (100 ms); virtualisation + runtime profile still open (UNVERIFIED perf) |
+| T9 | FIXED | warm re-check copies allowlisted cached consensus/descriptors only, never state; cold/warm labelled, timings never compared. Test `warm_cache_copies_only_directory_data` |
+| S5 | FIXED | STABLE only after S4 re-pass ≥10 min later, later session, same network; store-backed in CLI+app. Test `stable_requires_ten_minutes_and_later_session` |
+| Ranking §9.1 | FIXED | decay/Thompson ordering + quarantine (3 failures → 30m/2h/8h/24h/72h, release only by S4) enforced in candidate selection per network. Store test covers quarantine/selection/verified-lines |
+| A3 | FIXED | flight export `bridgehop-flight/1` (redacted, no raw line) + `flight-replay` recomputes verdict, rejects tampering; lab flight replayed consistent |
+| A5 | FIXED | editable foreign/domestic control hosts; doctor/verify preflight; local-network-down aborts, marks nothing dead |
+| A9 | PARTIAL | loopback-only SOCKS forwarder + health-checked failover implemented and tested (`connect` CLI); launching/managing upstream tors + warm standby automation NOT done — exact gap |
+| A11 | FIXED | Ed25519 signed pack from VERIFIED/STABLE store lines, warning inside pack, tamper/relabel rejected; `pack-create`/`pack-verify` CLI; cargo deny still ok |
+| A12 | PARTIAL | doctor (tor/pt/data-dir/store/cache/transports + controls), panic wipe (store VACUUM + source cache, `--yes` required), verified-only export. Discreet mode/background re-check/data-budget UI open |
+| A1/A2 | PARTIAL/FIXED | A1 = S2L fingerprint check (no Arti second opinion); A2 trap suite SIMULATED + real wrong-cert trap in hermetic lab |
+| A4/A6/A7/A8/A10 | PARTIAL/OPEN | A10 per-network memory done (store); A4 profiler, A6 parameter lab, A7 country hints, A8 Arti: NOT-PRESENT, deferred with reason (no live network/consent surface here) |
+| UI §13 | FIXED (build) / UNVERIFIED (runtime) | Verify page S0–S5 timeline, plain-words failure + next step, safety consent, doctor panel, verified-only copy, 8 locales ×190 keys parity, RTL. UI check/build 0/0; Tauri app build BLOCKED locally (gdk) |
+| G1 | PARTIAL | fmt 0; clippy core+cli -D warnings 0; tests 111 passed/1 live ignored; workspace incl. app BLOCKED (gdk) |
+| G2 | FIXED | cargo deny check exit 0 (ed25519-dalek added, licenses ok) |
+| G3 | FIXED | UI check/build 0 errors 0 warnings; locales 8×190 parity |
+| G4 | PARTIAL | simulator+trap SIMULATED pass; hermetic real lab: correct cert HANDSHAKE_OK (S2, ORCONN CONNECTED, consensus loading 30% then stall — bridge cannot fetch consensus via proxy egress), wrong cert FAILED stall(2). Full lab S4 BLOCKED by environment directory access |
+| G5 | PARTIAL | Termux suite 103/103 + bash -n; shellcheck NOT RUN locally (CI job owner-apply) |
+| G6 | UNVERIFIED | desktop/APK CI with new workflows not run (owner-apply) |
+| G7 | UNVERIFIED | no live S4 recorded; proxy-egress environment |
+| G8 | HARDWARE-PENDING | phone/Termux/Iran steps in docs/TERMUX.md + PR body |
+| G9 | FIXED | this file: every ID has evidence or a stated blocker |
+| §17 audit | FIXED/JUSTIFIED | no todo!/unimplemented!/dead controls; deadline-panic guard added; store errors now visible; remaining unwrap/allow justified in docs/TEST-RESULTS.md audit note |

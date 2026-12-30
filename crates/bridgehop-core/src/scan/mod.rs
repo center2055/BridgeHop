@@ -373,7 +373,18 @@ async fn probe_fronted(
             }
         }
     }
-    last.expect("at least one front target")
+    // Deadline may expire before the first front is tried; that is a
+    // timed-out probe, never a panic on external input (§17 audit).
+    last.unwrap_or_else(|| {
+        make_result(
+            bridge,
+            &targets[0].connect_host,
+            targets[0].port,
+            None,
+            Reachability::Unreachable,
+            "probe deadline expired before any front was tried",
+        )
+    })
 }
 
 fn make_result(

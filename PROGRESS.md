@@ -122,3 +122,34 @@ simulator + trap suite.
 Parent pushes P3 commits to PR #1, watches CI. Owner applies workflow
 files. Then P4 (sources/ranking integration, UI verify screen, S5)
 and a live S4 run on a direct-egress network / owner's phone.
+
+### Done in milestone 5 (P4+P5 feasible remainder)
+
+- Store v3 (verify records, per-network labels, pre-migration backup),
+  quarantine + Thompson candidate ordering enforced, S5 STABLE, warm
+  re-check (cached directory data only), VERIFIED-only export.
+- UI Verify page (S0–S5 timeline, plain-words failures, safety consent,
+  doctor, verified-only copy), 8 locales ×190 keys; Tauri commands
+  start_verify/doctor/verified_lines reusing run-id registry. App build
+  BLOCKED locally (gdk-3.0 absent) — UNVERIFIED runtime.
+- A3 flight export/replay, A5 control hosts, A11 Ed25519 signed packs,
+  A12 doctor + panic wipe, A9 loopback connect forwarder (partial:
+  upstream tor lifecycle not automated).
+- Hermetic lab REAL-PT: local unpublished obfs4 bridge; correct cert
+  HANDSHAKE_OK (S2, ORCONN CONNECTED, 30% loading_status stall —
+  consensus unreachable via proxy egress), wrong cert FAILED stall(2).
+  Engine now records S2 evidence before a bootstrap stall.
+- §18 docs complete; §17 audit fixes (deadline panic guard, visible
+  store errors); README honesty updated.
+- Gates: fmt 0, clippy core+cli -D warnings 0, tests 111 passed /
+  1 live ignored, cargo deny 0, UI locales/check/build 0/0,
+  Termux 103/103, shellcheck NOT RUN.
+
+### Readiness: REAL-PT-TESTED (partial) — not PRODUCTION-CANDIDATE
+
+Blockers: owner-apply workflow files (App has no workflows
+permission) so new CI/APK UNVERIFIED; live S4 UNVERIFIED (proxy-only
+egress); phone/Termux/Iran HARDWARE-PENDING; A4/A6/A7/A8 and A9
+tor-lifecycle open. Next: parent pushes P4/P5 to PR #1, owner applies
+workflows + runs the phone field test, then a live S4 record can
+promote readiness.

@@ -4,7 +4,8 @@
     "library": "Bibliothek",
     "history": "Verlauf",
     "settings": "Einstellungen",
-    "about": "Über"
+    "about": "Über",
+    "verify": "Verifizieren"
   },
   "app": {
     "tagline": "Bridge-Scanner"
@@ -179,5 +180,55 @@
     "body": "Eine neuere Version ist verfügbar. Öffnen Sie die Download-Seite, um sie zu erhalten.",
     "download": "Aktualisieren",
     "later": "Später"
+  },
+  "verify": {
+    "title": "Echte Verifizierung",
+    "subtitle": "Ein isoliertes Tor startet über eine Bridge und überträgt echte Daten. VERIFIED heißt: S4-Daten bestanden — nichts weniger.",
+    "mobileNote": "Echte Verifizierung startet tor/lyrebird; mobile Sandboxes verbieten das. Nutze die Desktop-App oder Termux auf diesem Telefon.",
+    "doctor": "Doctor",
+    "notFound": "nicht gefunden",
+    "canVerify": "kann verifizieren (S3/S4)",
+    "cannotVerify": "kann noch nicht verifizieren",
+    "bridgeLines": "Bridge-Zeilen",
+    "placeholder": "Bridge-Zeilen einfügen, eine pro Zeile",
+    "networkLabel": "Netzwerk-Label (bleibt auf diesem Gerät)",
+    "networkHint": "z. B. Zuhause, Mobilfunk",
+    "vpn": "VPN/Proxy aktiv (Ergebnisse nicht repräsentativ)",
+    "fullScan": "Gesamte Liste testen (Sicherheitsgrenzen aufgehoben; für den Provider sichtbar)",
+    "safetyNote": "Standardgrenzen: höchstens 12 Kandidaten, 2 gleichzeitig, Stopp nach 3 VERIFIED. Jeder echte Test lädt Verzeichnisdaten über die Bridge.",
+    "runBtn": "Bridges verifizieren",
+    "running": "Verifiziere…",
+    "notVerified": "nicht verifiziert",
+    "bootstrap": "Bootstrap",
+    "cold": "kalt",
+    "warm": "warm",
+    "verifiedTitle": "Verifizierte Bridges",
+    "copyVerified": "Nur verifizierte kopieren",
+    "copied": "Kopiert",
+    "verifiedNote": "Nur VERIFIED/STABLE mit Testzeit und Netzwerk-Label. Eng teilen — breites Teilen lässt Bridges sperren.",
+    "msg": {
+      "addOne": "Füge mindestens eine Bridge-Zeile hinzu."
+    },
+    "stage": {
+      "S0": "Parse",
+      "S1": "erreichbar",
+      "S2": "Handshake",
+      "S2L": "Link",
+      "S3": "Bootstrap",
+      "S4": "Daten",
+      "S5": "stabil"
+    },
+    "explain": {
+      "verified": "Echte Daten liefen über einen Circuit durch diese Bridge. Sie funktioniert jetzt in diesem Netz.",
+      "stable": "In einer späteren Sitzung erneut bestanden. Stabil in diesem Netz.",
+      "bootstrapped": "Tor startete über diese Bridge, aber Daten scheiterten. Nicht verifiziert — anderen Transport versuchen.",
+      "dataStall": "Daten stecken ({code}). Wahrscheinlich Drosselung oder Volumen-Cut. Anderen Transport versuchen.",
+      "bootstrapStall": "Bootstrap steckt ({code}). Bridge oder Front evtl. blockiert/aus. Frische Bridge holen.",
+      "ptMissing": "tor oder lyrebird nicht gefunden; echter Test konnte nicht laufen. Installieren oder in den pt-Ordner legen.",
+      "fingerprint": "Der erste Hop ist nicht die Bridge dieser Zeile. Dieser Zeile nicht trauen.",
+      "cancelled": "Abgebrochen. Das sagt nichts über die Bridge.",
+      "networkDown": "Dein lokales Netz scheint aus; nichts wurde als tot markiert.",
+      "generic": "Fehlgeschlagen ({code}). Andere Bridge oder Transport versuchen."
+    }
   }
 }

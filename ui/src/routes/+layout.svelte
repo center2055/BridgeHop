@@ -44,6 +44,7 @@
 
   const nav = [
     { href: '/', labelKey: 'nav.scan', icon: 'scan' },
+    { href: '/verify', labelKey: 'nav.verify', icon: 'verify' },
     { href: '/library', labelKey: 'nav.library', icon: 'library' },
     { href: '/history', labelKey: 'nav.history', icon: 'history' },
     { href: '/settings', labelKey: 'nav.settings', icon: 'settings' },
