@@ -19,7 +19,7 @@ NOT-PRESENT (code/feature absent in this tree), BLOCKED, HARDWARE-PENDING.
 | D9 | PARTIAL | run-id registry in `src-tauri/src/state.rs`; events still carry no run ID, UI mount-restore unchanged | `old_scan_finish_does_not_clear_new_scan_token` (app crate NOT RUN locally: gdk absent) |
 | D10 | PARTIAL | 8 MiB cap, only valid bridge lines kept, atomic cache writes. Freshest-valid/redirect policy still open (fastest mirror wins) | code + existing source tests |
 | D11 | PARTIAL | WAL, busy_timeout, foreign_keys, user_version=2, additive column migration. Backup/transactional migration framework still open | store tests pass on migrated schema |
-| D12 | CONFIRMED-OPEN | CI excludes app crate; release hard-coded tag, unpinned actions, contents:write, debug-APK fallback, Python patch, unchecked download. Only locale-parity CI step added here | audit of ci.yml/release.yml; P2 phase |
+| D12 | PARTIAL (owner-apply) | CI app-crate+deny+termux jobs, release K1-K6, nightly, SHA-pinned actions, Python patch -> bash; committed locally d2e8740 but GitHub App lacks workflows permission (403) so workflows NOT pushed/applied; APK UNVERIFIED | YAML validated (js-yaml); greps: no hard-coded tag, no python, all 39 uses SHA-pinned |
 | D13 | FIXED | `Reachability::Cancelled`, queued+in-flight, excluded from stats/store | `cancelled_scan_reports_cancelled_not_dead`, store test |
 | D14 | FIXED | exact-token endpoint, std::net, u16 port, reject-not-truncate; regex dependency removed | parser tests above; CLI smoke 999.1.1.1 → unparsed |
 | D15 | FIXED (core) | Persian/Arabic digits, bidi/ZW/BOM strip, fullwidth :/=, tabs, backticks, meek_azure alias. "Show what changed" UI still open | `persian_and_telegram_pastes_normalize`, `meek_azure_alias_is_recognized` |
@@ -32,10 +32,10 @@ NOT-PRESENT (code/feature absent in this tree), BLOCKED, HARDWARE-PENDING.
 | D22 | PARTIAL | every input gets final outcome incl. Cancelled; still one spawned task per bridge behind semaphore | cancelled test |
 | D23 | FIXED | `scan/tcp.rs resolve_all` (all answers, IPv4/IPv6 interleaved, deduped) + `connect_staggered` 250 ms happy-eyeballs, winner recorded in detail | `interleave_alternates_families_and_dedupes`, `staggered_connect_uses_second_address_and_records_winner` |
 | D24 | FIXED | one absolute per-probe deadline; DNS capped at half remaining (max 5 s), TCP/TLS/remaining fronts share the rest | `absolute_deadline_bounds_the_whole_probe` |
-| D25 | CONFIRMED-OPEN | no capability matrix; deep desktop-only handled ad hoc | audit |
+| D25 | FIXED | `capability.rs` registry transport x S0-S5; CLI `capabilities` table/json/markdown; docs/TRANSPORT-SUPPORT.md generated; UI reachable!=verified note 8 locales | 4 capability tests incl. nothing claims VERIFIED; CLI output in commit 5f7c64d |
 | E1 | NOT-PRESENT | no ClientTransportPlugin/control-port code in this tree to lock; T5 exact-duplicate dedupe added | `duplicate_lines_are_deduped` |
-| E2 | BLOCKED | cargo-deny not installed; deny check NOT RUN | baseline.md |
-| E3 | BLOCKED | Android APK not built here (no SDK/JDK); CI release workflow exists but unverified | baseline.md |
+| E2 | FIXED | deny.toml + cargo update + rusqlite 0.41 (CVE-2026-119375); 5 transitive Tauri GTK/zbus advisories ignored with reason+expiry | `cargo deny check` exit 0 locally 2026-12-30: advisories/bans/licenses/sources ok |
+| E3 | PARTIAL/UNVERIFIED | Android CI job rewritten (signed only, signer verify, artifacts); not run: workflows owner-apply + no SDK/JDK locally | release.yml YAML + local patch-script bash -n; APK NOT RUN |
 
 ## Traps T1–T14
 
@@ -62,10 +62,13 @@ NOT-PRESENT (code/feature absent in this tree), BLOCKED, HARDWARE-PENDING.
 | S2 handshake | PARTIAL (obfs4 deep only, real binary NOT RUN here) |
 | S2L/S3/S4/S5 | NOT-PRESENT — no isolated Tor engine; nothing may claim VERIFIED |
 | A1–A12 | NOT-PRESENT except Wilson ranking part of §9.1 (Thompson/quarantine open) |
-| K1–K10 | CONFIRMED-OPEN (see D12); K9: Tauri Android is the only Android path in tree |
-| V1–V6 / §11 | NOT-PRESENT — no Termux script in this tree; write from scratch in P2, phone HARDWARE-PENDING |
+| K1-K6,K9,K10 | PARTIAL (owner-apply) | K1 version tag/input+versionCode, K2 least-priv+SHA pins+WebView2 checksum gate, K3 RUNNER_TEMP 600+always delete, K4 fail naming secret/no debug APK, K5 signer vs var, K6 SHA256SUMS/SBOM/attestation/drafts, K9 sole Tauri Android org.bridgehop.app, K10 docs/ANDROID-DISTRIBUTION.md. K7/K8 tor packaging NOT-PRESENT | YAML/grep evidence; CI execution UNVERIFIED |
+| V1-V6 / S11 | FIXED (simulated) / HARDWARE-PENDING | scripts/termux/bridgehop-termux.sh from scratch, V1 both-agree V2 hard refusal V3 run binding V4 asset binding V5 fake gh real jq V6 one-signer+authenticated backup; docs/TERMUX.md | bash test suite 103 passed 0 failed locally; shellcheck NOT RUN (absent, CI job added); phone NOT RUN |
 | G1 | PARTIAL: fmt + core/cli clippy/test green; workspace incl. app BLOCKED locally (gdk) |
-| G2 | BLOCKED (cargo-deny absent) |
+| G2 | FIXED locally: cargo deny check exit 0 (exceptions justified in deny.toml) |
 | G3 | FIXED locally: UI check/build 0/0 + locale parity |
-| G4–G8 | NOT RUN / HARDWARE-PENDING (no simulator, lab, Termux suite, APK, live S4, phone) |
+| G4 | NOT RUN (no simulator/lab/trap suite yet, P3) |
+| G5 | PARTIAL: Termux suite 103/103 local; shellcheck NOT RUN locally (CI job owner-apply) |
+| G6 | UNVERIFIED: desktop/APK CI not run with new workflows (owner-apply) |
+| G7-G8 | NOT RUN / HARDWARE-PENDING (live S4, phone) |
 | G9 | This file; every row has evidence or a stated blocker |

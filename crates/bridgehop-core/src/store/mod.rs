@@ -203,8 +203,10 @@ impl Store {
              (started_unix, finished_unix, source, transport_filter, deep, total, reachable, slow, fronted, unreachable, unparsed, cancelled, unsupported) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
-                meta.started_unix,
-                now,
+                // rusqlite >= 0.38 dropped u64: ToSql; unix seconds fit i64
+                // until year 292277026596, clamp rather than wrap.
+                i64::try_from(meta.started_unix).unwrap_or(i64::MAX),
+                i64::try_from(now).unwrap_or(i64::MAX),
                 meta.source,
                 meta.transport_filter,
                 meta.deep as i64,
@@ -269,7 +271,7 @@ impl Store {
                     country,
                     asn,
                     as_org,
-                    now,
+                    i64::try_from(now).unwrap_or(i64::MAX),
                     meta.source,
                 ])?;
 
@@ -286,7 +288,7 @@ impl Store {
                     deep_ms,
                     r.probed_host,
                     r.probed_port,
-                    now,
+                    i64::try_from(now).unwrap_or(i64::MAX),
                 ])?;
             }
         }

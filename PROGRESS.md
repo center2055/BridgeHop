@@ -60,3 +60,36 @@
 Owner installs GitHub App on the repo → push branch + open PR, watch CI,
 fix failures. Then P2 pipeline/Termux, then P3 S3/S4 engine with
 simulator + trap suite.
+
+### Done in milestone 3 (P2 pipeline + Termux + D25)
+
+- PR live: https://github.com/ysa-py/BridgeHop/pull/1 (P0/P1 pushed).
+  CI run 52781625884: ubuntu Rust OK, macos-26-intel OK, Front end OK,
+  windows-latest Test step FAILURE (logs need sign-in; root cause
+  UNVERIFIED). Windows hardening commit 0b6a149: ephemeral-port-reuse
+  guard, accept-and-close listener loops, 5 s loopback test timeouts,
+  cache-save unique temp + Windows rename fallback. Assertions unchanged.
+- D25 capability registry (core) + CLI `capabilities` + generated
+  docs/TRANSPORT-SUPPORT.md + UI honesty note (8 locales, 147 keys).
+- Termux autopilot from scratch (scripts/termux/, docs/TERMUX.md):
+  V1–V6 by design; test suite 103 passed / 0 failed locally (fake gh
+  runs real jq); shellcheck NOT RUN locally (absent; CI job added);
+  phone/Termux HARDWARE-PENDING.
+- E2/G2: cargo update + rusqlite 0.41 (CVE-2026-119375) + deny.toml;
+  `cargo deny check` exit 0 locally. MSRV now 1.89.
+- K1–K6/K9/K10 workflows rewritten (ci/release/nightly, SHA-pinned,
+  least-privilege, signed-only Android, SHA256SUMS/SBOM/attestation,
+  drafts) + Python signing patch replaced with bash (R8) +
+  docs/ANDROID-DISTRIBUTION.md. **OWNER-APPLY**: GitHub App has no
+  workflows permission (403), so .github/workflows/{ci,release,nightly}.yml
+  (commit d2e8740) cannot be pushed by the agent; owner must apply them
+  (or grant workflows permission). APK/CI execution UNVERIFIED.
+- Gates locally: fmt 0, core+cli clippy -D warnings 0, tests 79 passed /
+  1 pre-existing live ignored, cargo deny 0, UI check/build 0/0,
+  locale parity 8x147, Termux suite 103/103.
+
+### Next step
+
+Parent pushes non-workflow P2 commits to PR #1 and watches Windows CI.
+Owner applies workflow files. Then P3 isolated-Tor S3/S4 engine +
+simulator + trap suite.

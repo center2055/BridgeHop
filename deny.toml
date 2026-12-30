@@ -1,0 +1,98 @@
+# cargo-deny policy for BridgeHop (spec E2, gate G2).
+#
+# Checked in CI by the `deny` job (EmbarkStudios/cargo-deny-action,
+# `cargo deny check`; all-features is set in [graph] below). Every
+# exception below is justified inline; do not add an exception without a
+# reason a reviewer can check.
+#
+# BridgeHop itself is GPL-3.0-or-later. Dependency licences must be
+# compatible with distributing the combined work under GPL-3.0-or-later.
+
+[graph]
+# Check the full feature set, including optional transports (qr,
+# deep-verify), so an optional dependency cannot sneak past the policy.
+all-features = true
+
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+# Known vulnerabilities fail CI (cargo-deny default). Unmaintained and
+# unsound advisories warn for workspace and transitive crates alike
+# ("all"): they need a human decision (replace, fork, accept), not a
+# silent pass.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Ignored advisories: every entry needs the RUSTSEC id, why it does not
+# affect BridgeHop, and a removal date. All five below are transitive
+# through Tauri GTK/zbus on Linux desktop; none is reachable from
+# BridgeHop code paths, and no fixed upstream release exists yet
+# (checked 2026-12-30 after cargo update). Re-check at each release.
+ignore = [
+  { id = "RUSTSEC-2024-0370", reason = "proc-macro-error unmaintained; build-time only via gtk macro chain, no runtime code", expiry = "2027-06-30" },
+  { id = "RUSTSEC-2024-0429", reason = "glib VariantStrIter unsound; BridgeHop never uses glib Variant APIs (Tauri pulls glib transitively on Linux)", expiry = "2027-06-30" },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained; transitive via zbus/Tauri Linux tray, no direct use", expiry = "2027-06-30" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained; transitive via zbus/Tauri Linux tray, no direct use", expiry = "2027-06-30" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained; build-time derive via zbus, no runtime code", expiry = "2027-06-30" },
+]
+
+[licenses]
+# Permissive licences used by the dependency tree (Tauri, tokio, reqwest,
+# rusqlite, ICU, ring/webpki, ...). All are GPL-3.0-compatible.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "Unlicense",
+  "CC0-1.0",
+  "MIT-0",
+  # Boost Software License: permissive, no copyleft (e.g. small utility
+  # crates in the Tauri tree).
+  "BSL-1.0",
+  # Unicode data licence (ICU4X / unicode-ident tables). Unicode-DFS-2016
+  # and BSD-2-Clause were removed: not present in the current tree
+  # (cargo-deny license-not-encountered); re-add if a dependency needs them.
+  "Unicode-3.0",
+  # Mozilla Public License 2.0: file-level weak copyleft, explicitly
+  # compatible with GPL distribution (e.g. option-ext, webpki-roots).
+  # Modified MPL files must stay MPL; we do not modify them.
+  "MPL-2.0",
+  # Community Data License Agreement (Permissive) 2.0: covers bundled
+  # root-certificate data, not code copyleft.
+  "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+# Workspace crates are not publish=false, so the private-crate exemption
+# does not apply; grant our own GPL licence per-crate instead of allowing
+# GPL for arbitrary dependencies.
+exceptions = [
+  { allow = ["GPL-3.0-or-later"], name = "bridgehop-core" },
+  { allow = ["GPL-3.0-or-later"], name = "bridgehop-cli" },
+  { allow = ["GPL-3.0-or-later"], name = "bridgehop-app" },
+  # Apache-2.0 with the LLVM exception (permissive; the exception only
+  # relaxes Apache-2.0 for compiler-output use). Single crate in tree.
+  { allow = ["Apache-2.0 WITH LLVM-exception"], name = "target-lexicon" },
+]
+
+[bans]
+# Duplicate versions are common in the Tauri tree and not by themselves a
+# defect; warn so growth is visible, deny would make CI permanently red.
+multiple-versions = "warn"
+# Wildcard version requirements ("*") are forbidden for registry
+# dependencies: every dependency must state a real version range.
+wildcards = "deny"
+# Workspace-internal path dependencies (bridgehop-core) carry no version
+# requirement by design; they are not published to a registry.
+allow-wildcard-paths = true
+deny = []
+skip = []
+
+[sources]
+# Only crates.io. No git dependencies, no unknown registries: a new source
+# is a supply-chain decision that must be reviewed here first.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

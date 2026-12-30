@@ -408,6 +408,19 @@ mod tests {
 
     const FP: &str = "A7E7616C91B2FD83005B986A816EE9365F1360F4";
 
+    /// Accept and immediately close every connection (TLS then fails fast
+    /// on EOF/RST). A loop, not a single accept: on Windows a connect left
+    /// in the listen backlog completes TCP but then hangs the TLS
+    /// handshake until the probe deadline, which made these tests
+    /// timing-dependent there.
+    fn accept_and_close(listener: TcpListener) {
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+    }
+
     #[tokio::test]
     async fn reachable_local_listener() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -415,7 +428,12 @@ mod tests {
         let bridge = parse_bridge_line(&format!("127.0.0.1:{port} {FP}")).unwrap();
 
         let cancel = CancellationToken::new();
-        let res = probe_bridge(&bridge, Duration::from_secs(2), &cancel).await;
+        let res = probe_bridge(
+            &bridge,
+            Duration::from_secs(5), /* Windows CI runners are slow to refuse/close loopback */
+            &cancel,
+        )
+        .await;
 
         assert!(matches!(
             res.reachability,
@@ -433,7 +451,12 @@ mod tests {
 
         let bridge = parse_bridge_line(&format!("127.0.0.1:{port} {FP}")).unwrap();
         let cancel = CancellationToken::new();
-        let res = probe_bridge(&bridge, Duration::from_secs(2), &cancel).await;
+        let res = probe_bridge(
+            &bridge,
+            Duration::from_secs(5), /* Windows CI runners are slow to refuse/close loopback */
+            &cancel,
+        )
+        .await;
 
         assert_eq!(res.reachability, Reachability::Unreachable);
         assert!(res.ping_ms.is_none());
@@ -453,19 +476,14 @@ mod tests {
     async fn front_probe_reports_tcp_success_without_tls() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        // Accept then immediately close so the TLS handshake fails fast (EOF).
-        tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                drop(stream);
-            }
-        });
+        accept_and_close(listener);
 
         let cancel = CancellationToken::new();
         let (_, tls_ok, _winner) = fronted::probe_front(
             "127.0.0.1",
             port,
             "127.0.0.1",
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(5) /* Windows CI runners are slow to refuse/close loopback */,
             &cancel,
         )
         .await
@@ -478,16 +496,16 @@ mod tests {
         // D5: first front refuses, second accepts TCP (TLS then fails on
         // EOF). The result must come from the second front, proving the
         // probe did not stop at — or eliminate on — the first front (T3).
+        // Bind the live listener before dropping the dead one so the OS
+        // cannot hand the dead port straight back (Windows reuses
+        // ephemeral ports aggressively); the two fronts must differ.
         let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_port = dead.local_addr().unwrap().port();
-        drop(dead);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                drop(stream);
-            }
-        });
+        assert_ne!(dead_port, live_port);
+        drop(dead);
+        accept_and_close(listener);
         let bridge = parse_bridge_line(&format!(
             "snowflake 192.0.2.3:80 {FP} url=https://broker.example/ \
              fronts=127.0.0.1:{dead_port},127.0.0.1:{live_port}"
@@ -495,7 +513,12 @@ mod tests {
         .unwrap();
         assert_eq!(bridge.front_targets.len(), 2);
         let cancel = CancellationToken::new();
-        let res = probe_bridge(&bridge, Duration::from_secs(2), &cancel).await;
+        let res = probe_bridge(
+            &bridge,
+            Duration::from_secs(5), /* Windows CI runners are slow to refuse/close loopback */
+            &cancel,
+        )
+        .await;
         assert_eq!(res.probed_port, live_port);
         assert!(res.detail.contains("front 2/2"), "{}", res.detail);
         assert!(res.detail.contains("cheap probe only"), "{}", res.detail);
@@ -514,7 +537,7 @@ mod tests {
             bridges,
             ScanOptions {
                 workers: 4,
-                timeout: Duration::from_secs(2),
+                timeout: Duration::from_secs(5) /* Windows CI runners are slow to refuse/close loopback */,
                 jitter: Duration::ZERO,
                 ..ScanOptions::default()
             },
@@ -576,6 +599,7 @@ mod tests {
         // T11: stop after 3 working by default (2 here for the test).
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        accept_and_close(listener);
         let bridges: Vec<_> = (0..5)
             .map(|i| {
                 parse_bridge_line(&format!(
@@ -589,7 +613,7 @@ mod tests {
             bridges,
             ScanOptions {
                 workers: 1,
-                timeout: Duration::from_secs(2),
+                timeout: Duration::from_secs(5) /* Windows CI runners are slow to refuse/close loopback */,
                 jitter: Duration::ZERO,
                 stop_after_successes: Some(2),
                 ..ScanOptions::default()

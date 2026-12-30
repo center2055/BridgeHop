@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use tokio::net::TcpStream;
+#[allow(deprecated)] // deliberate ring provider, see TLS_CONFIG note
 use tokio_rustls::rustls::crypto::ring::default_provider;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -20,6 +21,10 @@ use tokio_util::sync::CancellationToken;
 use super::tcp::{probe_tcp, remaining};
 
 /// Shared client TLS config trusting the webpki root set, built with the ring crypto provider.
+// Deliberate: ring provider (no aws-lc-rs C build, smaller binary). Upstream
+// deprecates it only for lacking post-quantum groups, which an S1 front
+// probe does not need; revisit if PQ fronting becomes relevant.
+#[allow(deprecated)]
 static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

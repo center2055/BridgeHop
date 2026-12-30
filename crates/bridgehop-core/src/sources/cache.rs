@@ -97,9 +97,31 @@ fn save(store: &CacheStore) -> std::io::Result<()> {
     let dir = paths::ensure_data_dir()?;
     let json = serde_json::to_string(store).map_err(std::io::Error::other)?;
     // Atomic replace (D10): a crash mid-write must not corrupt the cache.
-    let tmp = dir.join(format!("{CACHE_FILE}.tmp-{}", std::process::id()));
+    // The temp name is unique per call (not just per process) so concurrent
+    // saves in one process cannot clobber each other's temp file — on
+    // Windows a shared temp path also fails while another handle is open.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{CACHE_FILE}.tmp-{}-{seq}", std::process::id()));
     std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, dir.join(CACHE_FILE))
+    let dest = dir.join(CACHE_FILE);
+    match std::fs::rename(&tmp, &dest) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Windows cannot rename over a destination that another handle
+            // holds open (e.g. a concurrent reader); fall back to
+            // remove-then-rename there. Other platforms keep atomicity.
+            #[cfg(windows)]
+            {
+                let _ = std::fs::remove_file(&dest);
+                if std::fs::rename(&tmp, &dest).is_ok() {
+                    return Ok(());
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
 }
 
 pub fn now_unix() -> u64 {

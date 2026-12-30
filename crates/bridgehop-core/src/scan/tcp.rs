@@ -206,11 +206,14 @@ mod tests {
     #[tokio::test]
     async fn staggered_connect_uses_second_address_and_records_winner() {
         // D23: first answer refuses, second works — winner is recorded.
+        // Bind live before dropping dead: ephemeral-port reuse (common on
+        // Windows) must not make the "dead" and "live" addresses identical.
         let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead.local_addr().unwrap();
-        drop(dead);
         let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_addr = live.local_addr().unwrap();
+        assert_ne!(dead_addr, live_addr);
+        drop(dead);
         let cancel = CancellationToken::new();
         let probe = connect_staggered(
             vec![dead_addr, live_addr],
