@@ -9,9 +9,11 @@
 //! - Cancelled is evidence-free and excluded from statistics (D13).
 
 pub mod advanced;
+pub mod connect;
 pub mod control;
 pub mod data;
 pub mod engine;
+pub mod lab;
 pub mod ranking;
 pub mod simulator;
 
@@ -298,6 +300,10 @@ pub struct VerifyOptions {
     /// to copy into the fresh DataDirectory. State is never copied, and
     /// cold/warm timings are never compared.
     pub warm_from: Option<PathBuf>,
+    /// A4 soak: keep transferring payload chunks for this long after the
+    /// first S4 success (consented, capped at 5 min by ProfileOptions
+    /// validation in the CLI). Zero = no soak.
+    pub soak: Duration,
 }
 
 impl Default for VerifyOptions {
@@ -317,6 +323,7 @@ impl Default for VerifyOptions {
             run_id: String::new(),
             session_id: String::new(),
             warm_from: None,
+            soak: Duration::ZERO,
         }
     }
 }
@@ -346,6 +353,9 @@ pub struct VerifyRecord {
     pub timestamp_unix: u64,
     #[serde(default)]
     pub session_id: String,
+    /// A4 cut/throttle classification of the S4 transfer, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<lab::CutProfile>,
     pub flight: Vec<String>,
 }
 
@@ -372,6 +382,7 @@ impl VerifyRecord {
             bridgehop_version: env!("CARGO_PKG_VERSION").to_string(),
             tor_version: None,
             pt_version: None,
+            profile: None,
             timestamp_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())

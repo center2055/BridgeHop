@@ -58,10 +58,20 @@ enum Command {
     PackCreate(PackCreateArgs),
     /// Verify a signed offline pack's signature and print its lines.
     PackVerify(PackVerifyArgs),
-    /// Connect mode (A9, partial): loopback SOCKS forwarder with
-    /// health-checked failover across already-running tor SOCKS
-    /// endpoints. Launching/managing those tors is not yet automated.
-    Connect(ConnectArgs),
+    /// Connect mode (A9): loopback SOCKS forwarder with health-checked
+    /// failover. Either pass already-running tor SOCKS endpoints
+    /// (--socks) or bridge lines (--bridges) and BridgeHop launches and
+    /// manages one isolated tor per bridge with backoff restarts.
+    Connect(Box<ConnectArgs>),
+    /// Parameter lab (A6): list one-parameter-at-a-time variants of a
+    /// bridge line (front/url/servername/utls-imitate). Dry-run by
+    /// default; --run verifies each variant (capped, consent required).
+    /// A cheap-probe failure never eliminates a variant (T3).
+    ParamLab(Box<ParamLabArgs>),
+    /// Country hints (A7): recommended transport order from the Tor
+    /// Circumvention Settings API. Ordering hint only; local VERIFIED
+    /// results always win. Fetching needs --consent (reveals your IP).
+    CountryHints(CountryHintsArgs),
 }
 
 #[derive(Args)]
@@ -102,8 +112,64 @@ struct ConnectArgs {
     #[arg(long, default_value = "127.0.0.1:19050")]
     bind: String,
     /// Upstream tor SOCKS endpoint (repeatable, failover order).
-    #[arg(long = "socks", required = true)]
+    #[arg(long = "socks")]
     socks: Vec<String>,
+    /// Bridge lines file: launch/manage one isolated tor per bridge
+    /// (A9 lifecycle, health checks, backoff restarts). At most 4.
+    #[arg(long)]
+    bridges: Option<PathBuf>,
+    /// Path to the tor binary (managed mode).
+    #[arg(long)]
+    tor: Option<PathBuf>,
+    /// Path to the pluggable-transport client (managed mode).
+    #[arg(long)]
+    pt: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct ParamLabArgs {
+    /// Read one bridge line from a file (default: stdin, first line).
+    #[arg(short, long)]
+    file: Option<PathBuf>,
+    /// Alternative front= value (repeatable). Default: rotate fronts=.
+    #[arg(long = "front")]
+    fronts: Vec<String>,
+    /// Alternative url= value (repeatable).
+    #[arg(long = "url")]
+    urls: Vec<String>,
+    /// Alternative servername= value (repeatable, webtunnel SNI).
+    #[arg(long = "servername")]
+    servernames: Vec<String>,
+    /// Alternative utls-imitate= value (repeatable, snowflake).
+    #[arg(long = "utls-imitate")]
+    utls_imitate: Vec<String>,
+    /// Actually verify each variant with an isolated tor (real tests,
+    /// visible to your network provider). Needs --consent.
+    #[arg(long)]
+    run: bool,
+    /// Consent to run real verification for each variant (max 12).
+    #[arg(long)]
+    consent: bool,
+    /// Path to the tor binary (with --run).
+    #[arg(long)]
+    tor: Option<PathBuf>,
+    /// Path to the pluggable-transport client (with --run).
+    #[arg(long)]
+    pt: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct CountryHintsArgs {
+    /// ISO 3166-1 alpha-2 country code (default: server geolocates IP).
+    #[arg(long)]
+    country: Option<String>,
+    /// Consent to contact bridges.torproject.org (reveals your IP).
+    /// Without it, only a fresh local cache is shown.
+    #[arg(long)]
+    consent: bool,
+    /// Transports to ask about (repeatable; default: all known).
+    #[arg(long = "transport")]
+    transports: Vec<String>,
 }
 
 #[derive(Args)]
@@ -202,6 +268,14 @@ struct VerifyArgs {
     /// Domestic control host URL.
     #[arg(long, default_value = "")]
     control_domestic: String,
+    /// A4 profiler consent: required for --payload-kb above 256 or any
+    /// --soak-secs. Larger transfers download more through the bridge.
+    #[arg(long)]
+    profile_consent: bool,
+    /// A4 soak: keep transferring for this many seconds after the first
+    /// S4 success (max 300, needs --profile-consent).
+    #[arg(long, default_value_t = 0)]
+    soak_secs: u64,
 }
 
 #[derive(Args)]
@@ -367,7 +441,9 @@ async fn main() -> ExitCode {
         Command::FlightReplay(args) => run_flight_replay(args),
         Command::PackCreate(args) => run_pack_create(args),
         Command::PackVerify(args) => run_pack_verify(args),
-        Command::Connect(args) => run_connect(args).await,
+        Command::Connect(args) => run_connect(*args).await,
+        Command::ParamLab(args) => run_param_lab(*args).await,
+        Command::CountryHints(args) => run_country_hints(args).await,
     };
     match ok {
         Ok(true) => ExitCode::SUCCESS,
@@ -939,6 +1015,177 @@ async fn run_connect(args: ConnectArgs) -> io::Result<bool> {
         .bind
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid --bind address"))?;
+    if !bind.ip().is_loopback() {
+        eprintln!("refusing non-loopback bind {bind} (connect mode is loopback only)");
+        return Ok(false);
+    }
+    let cancel = CancellationToken::new();
+    let signal = cancel.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        signal.cancel();
+    });
+
+    // Managed mode (A9 lifecycle): one isolated tor per bridge, health
+    // checks, failover order, exponential-backoff restarts.
+    if let Some(path) = &args.bridges {
+        use bridgehop_core::verify::connect::{ManagedTor, UpstreamState};
+        use bridgehop_core::verify::VerifyOptions;
+        let input = std::fs::read_to_string(path)?;
+        let bridges: Vec<_> = parse_bridge_lines(input.lines())
+            .into_iter()
+            .filter(|b| b.invalid_reason.is_none())
+            .take(4)
+            .collect();
+        if bridges.is_empty() {
+            eprintln!("no valid bridge lines in {}", path.display());
+            return Ok(false);
+        }
+        let opts = VerifyOptions {
+            tor_path: args.tor.clone(),
+            pt_path: args.pt.clone(),
+            ..Default::default()
+        };
+        let mut managed: Vec<Option<ManagedTor>> = Vec::new();
+        let mut states: Vec<UpstreamState> = Vec::new();
+        for bridge in &bridges {
+            match ManagedTor::spawn(bridge, &opts, Duration::from_secs(60)).await {
+                Ok(tor) => {
+                    eprintln!(
+                        "managed tor up: {} socks={} bootstrap={}%",
+                        tor.label, tor.socks_addr, tor.bootstrap_percent
+                    );
+                    managed.push(Some(tor));
+                    states.push(UpstreamState::default());
+                }
+                Err(code) => {
+                    eprintln!(
+                        "managed tor failed for {} bridge: {} (will retry with backoff)",
+                        bridge.transport.token(),
+                        code.code()
+                    );
+                    managed.push(None);
+                    let mut state = UpstreamState::default();
+                    state.record_failure(unix_now());
+                    states.push(state);
+                }
+            }
+        }
+        // Supervisor: restart dead tors when their backoff is due; the
+        // forwarder snapshot is refreshed by restarting it with the
+        // current healthy set whenever membership changes.
+        loop {
+            let upstreams: Vec<ConnectUpstream> =
+                managed.iter().flatten().map(|tor| tor.upstream()).collect();
+            if upstreams.is_empty() {
+                eprintln!("no managed tor running; waiting for backoff retry");
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            } else {
+                eprintln!(
+                    "connect mode (managed): SOCKS forwarder on {bind} -> {} tor(s),                      health-checked failover. Ctrl-C to stop.",
+                    upstreams.len()
+                );
+                let cycle = CancellationToken::new();
+                let cycle_signal = cycle.clone();
+                let parent = cancel.clone();
+                tokio::spawn(async move {
+                    parent.cancelled().await;
+                    cycle_signal.cancel();
+                });
+                let forwarder = tokio::spawn(run_connect_forwarder(bind, upstreams, cycle.clone()));
+                // Health/restart supervision every 15 s; a membership
+                // change restarts the forwarder with a fresh snapshot.
+                let mut changed = false;
+                while !cancel.is_cancelled() {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                    }
+                    for (i, slot) in managed.iter_mut().enumerate() {
+                        match slot {
+                            Some(tor) => {
+                                if tor.health(Duration::from_secs(5)).await {
+                                    states[i].record_success();
+                                } else if !tor.is_running() {
+                                    eprintln!("managed tor died: {}", tor.label);
+                                    *slot = None;
+                                    states[i].record_failure(unix_now());
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                if states[i].retry_due(unix_now()) {
+                                    match ManagedTor::spawn(
+                                        &bridges[i],
+                                        &opts,
+                                        Duration::from_secs(60),
+                                    )
+                                    .await
+                                    {
+                                        Ok(tor) => {
+                                            eprintln!(
+                                                "managed tor restarted: {} socks={}",
+                                                tor.label, tor.socks_addr
+                                            );
+                                            *slot = Some(tor);
+                                            states[i].record_success();
+                                            changed = true;
+                                        }
+                                        Err(code) => {
+                                            eprintln!(
+                                                "managed tor restart failed: {}",
+                                                code.code()
+                                            );
+                                            states[i].record_failure(unix_now());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        break;
+                    }
+                }
+                cycle.cancel();
+                let _ = forwarder.await;
+                if cancel.is_cancelled() {
+                    break;
+                }
+            }
+            // Retry due restarts even when no tor is running.
+            for (i, slot) in managed.iter_mut().enumerate() {
+                if slot.is_none() && states[i].retry_due(unix_now()) {
+                    if let Ok(tor) =
+                        ManagedTor::spawn(&bridges[i], &opts, Duration::from_secs(60)).await
+                    {
+                        eprintln!(
+                            "managed tor restarted: {} socks={}",
+                            tor.label, tor.socks_addr
+                        );
+                        *slot = Some(tor);
+                        states[i].record_success();
+                    } else {
+                        states[i].record_failure(unix_now());
+                    }
+                }
+            }
+        }
+        for slot in managed.into_iter().flatten() {
+            slot.shutdown().await;
+        }
+        eprintln!("connect mode stopped; managed tors shut down");
+        return Ok(true);
+    }
+
+    // External mode: already-running tor SOCKS endpoints.
+    if args.socks.is_empty() {
+        eprintln!("connect mode needs --socks <addr> (repeatable) or --bridges <file>");
+        return Ok(false);
+    }
     let mut upstreams = Vec::new();
     for (i, socks) in args.socks.iter().enumerate() {
         let addr: std::net::SocketAddr = socks
@@ -957,12 +1204,6 @@ async fn run_connect(args: ConnectArgs) -> io::Result<bool> {
         "connect mode: SOCKS forwarder on {bind} -> {} upstream(s), health-checked failover. Ctrl-C to stop.",
         upstreams.len()
     );
-    let cancel = CancellationToken::new();
-    let signal = cancel.clone();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        signal.cancel();
-    });
     run_connect_forwarder(bind, upstreams, cancel).await?;
     Ok(true)
 }
@@ -1083,10 +1324,21 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
         .iter()
         .map(|b| (b.id.clone(), b.raw.clone()))
         .collect();
+    // A4 profiler caps + consent (larger payload / soak).
+    let profile = bridgehop_core::verify::lab::ProfileOptions {
+        payload_bytes: args.payload_kb.saturating_mul(1024),
+        soak: Duration::from_secs(args.soak_secs),
+        consent: args.profile_consent,
+    };
+    if let Err(e) = profile.validate() {
+        eprintln!("profiler: {e}");
+        return Ok(false);
+    }
     let opts = VerifyOptions {
         tor_path: args.tor.clone(),
         pt_path: args.pt.clone(),
-        payload_bytes: args.payload_kb.saturating_mul(1024),
+        payload_bytes: profile.payload_bytes,
+        soak: profile.soak,
         network_label: args.network_label.clone(),
         vpn_detected: args.vpn,
         run_id: format!("verify-{}", unix_now()),
@@ -1272,4 +1524,152 @@ fn print_summary(results: &[ScanResult], total: usize) {
          {fronted} fronted), {unreachable} unreachable, {unparsed} skipped, \
          {cancelled} cancelled, {unsupported} unsupported"
     );
+}
+
+/// A6 parameter lab: dry-run listing by default (labels only, lines are
+/// secrets and are not printed); --run --consent verifies each variant.
+async fn run_param_lab(args: ParamLabArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::lab::{param_variants, ParamAlternatives};
+    let input = if let Some(path) = &args.file {
+        std::fs::read_to_string(path)?
+    } else {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        buf
+    };
+    let bridges = parse_bridge_lines(input.lines());
+    let Some(bridge) = bridges.first() else {
+        eprintln!("no bridge line found in input");
+        return Ok(false);
+    };
+    let alts = ParamAlternatives {
+        fronts: args.fronts.clone(),
+        urls: args.urls.clone(),
+        servernames: args.servernames.clone(),
+        utls_imitate: args.utls_imitate.clone(),
+    };
+    let variants = param_variants(bridge, &alts);
+    eprintln!(
+        "parameter lab: {} variant(s), one parameter changed at a time; \
+         a cheap-probe failure eliminates nothing (T3)",
+        variants.len()
+    );
+    if !args.run {
+        for v in &variants {
+            println!(
+                "{:<40} changed={:<14} {}",
+                v.label,
+                v.changed_param.as_deref().unwrap_or("-"),
+                v.note
+            );
+        }
+        eprintln!("dry-run: pass --run --consent to verify each variant for real");
+        return Ok(true);
+    }
+    if !args.consent {
+        eprintln!(
+            "--run needs --consent: each variant bootstraps an isolated tor \
+             and is visible to your network provider"
+        );
+        return Ok(false);
+    }
+    use bridgehop_core::verify::engine::verify_bridge;
+    use bridgehop_core::verify::VerifyOptions;
+    let opts = VerifyOptions {
+        tor_path: args.tor.clone(),
+        pt_path: args.pt.clone(),
+        run_id: format!("param-lab-{}", unix_now()),
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    let signal = cancel.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        signal.cancel();
+    });
+    let mut any_verified = false;
+    for variant in &variants {
+        let parsed = parse_bridge_lines(std::iter::once(variant.line.as_str()));
+        let Some(variant_bridge) = parsed.first() else {
+            println!("{:<40} UNPARSED", variant.label);
+            continue;
+        };
+        let record = verify_bridge(variant_bridge, &opts, &cancel).await;
+        any_verified |= record.verdict.is_verified();
+        println!(
+            "{:<40} {:<14} stage={} failure={}",
+            variant.label,
+            record.verdict.label(),
+            record.highest_stage.as_deref().unwrap_or("-"),
+            record.failure.as_deref().unwrap_or("-")
+        );
+        if cancel.is_cancelled() {
+            break;
+        }
+    }
+    Ok(any_verified)
+}
+
+/// A7 country hints: consent-gated fetch + 7-day cache; ordering hint
+/// only, local VERIFIED results always win.
+async fn run_country_hints(args: CountryHintsArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::lab::{
+        fetch_country_hints, hints_cache_path, CachedHints, HttpsHintTransport,
+    };
+    let cache_path = hints_cache_path();
+    let cached = CachedHints::load(&cache_path);
+    let hints = if args.consent {
+        let transport = HttpsHintTransport::default();
+        match fetch_country_hints(&transport, true, args.country.as_deref(), &args.transports).await
+        {
+            Ok(hints) => {
+                let entry = CachedHints {
+                    fetched_unix: unix_now(),
+                    hints: hints.clone(),
+                };
+                if let Err(e) = entry.save(&cache_path) {
+                    eprintln!("warning: could not cache country hints: {e}");
+                }
+                hints
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                match cached {
+                    Some(entry) => {
+                        eprintln!("falling back to cached hints (ordering only)");
+                        entry.hints
+                    }
+                    None => return Ok(false),
+                }
+            }
+        }
+    } else {
+        match cached {
+            Some(entry) if entry.is_fresh(unix_now()) => entry.hints,
+            Some(_) => {
+                eprintln!(
+                    "cached country hints are stale; pass --consent to refresh \
+                     (the request reveals your IP to bridges.torproject.org)"
+                );
+                return Ok(false);
+            }
+            None => {
+                eprintln!(
+                    "no cached country hints; pass --consent to fetch \
+                     (the request reveals your IP to bridges.torproject.org)"
+                );
+                return Ok(false);
+            }
+        }
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "country": hints.country,
+            "transport_order": hints.transport_order(),
+            "note": "ordering hint only; local VERIFIED results always win; \
+                     a hint never verifies or eliminates a bridge",
+        })
+    );
+    Ok(true)
 }

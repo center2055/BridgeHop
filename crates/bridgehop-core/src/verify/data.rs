@@ -22,6 +22,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
+use super::lab::{classify_transfer, CutProfile, TransferEnd, TransferSample, TransferTrace};
 use super::{FailureCode, Timeouts, VerifyOptions};
 use crate::verify::control::hex;
 
@@ -178,6 +179,10 @@ pub struct FetchOutcome {
     pub bytes: u64,
     pub first_byte_ms: Option<u64>,
     pub duration_ms: u64,
+    /// A4 byte curve (body bytes over time) for the cut/throttle profiler.
+    pub samples: Vec<TransferSample>,
+    /// How the transfer ended (A4 classification input).
+    pub end: Option<TransferEnd>,
 }
 
 /// HTTP(S) GET through the isolated tor's SOCKS port. Reads at most
@@ -190,24 +195,61 @@ pub async fn fetch_via_tor(
     timeouts: &Timeouts,
     cancel: &CancellationToken,
 ) -> Result<FetchOutcome, FailureCode> {
-    let parsed = parse_url(url).ok_or(FailureCode::InvalidConfig)?;
+    fetch_via_tor_traced(socks, url, max_bytes, timeouts, cancel)
+        .await
+        .0
+}
+
+/// Like [`fetch_via_tor`] but always returns the A4 transfer trace, also
+/// on failure (a stall/reset curve is exactly what the profiler needs).
+pub async fn fetch_via_tor_traced(
+    socks: SocketAddr,
+    url: &str,
+    max_bytes: u64,
+    timeouts: &Timeouts,
+    cancel: &CancellationToken,
+) -> (Result<FetchOutcome, FailureCode>, TransferTrace) {
+    let mut trace = TransferTrace {
+        samples: Vec::new(),
+        end: TransferEnd::Reset,
+        expected_bytes: max_bytes,
+        stall_window_ms: timeouts.data_stall.as_millis() as u64,
+    };
+    macro_rules! fail {
+        ($e:expr) => {
+            return (Err($e), trace)
+        };
+    }
+    let parsed = match parse_url(url) {
+        Some(parsed) => parsed,
+        None => fail!(FailureCode::InvalidConfig),
+    };
     let (user, pass) = unique_socks_credentials();
     let started = Instant::now();
     let stream = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(FailureCode::Cancelled),
-        s = socks5h_connect(socks, &parsed.host, parsed.port, &user, &pass, timeouts.first_byte) => s?,
+        _ = cancel.cancelled() => { trace.end = TransferEnd::Cancelled; fail!(FailureCode::Cancelled) },
+        s = socks5h_connect(socks, &parsed.host, parsed.port, &user, &pass, timeouts.first_byte) => match s {
+            Ok(stream) => stream,
+            Err(e) => fail!(e),
+        },
     };
 
     // Box the two stream flavours behind one AsyncRead+Write.
     let mut io: Box<dyn ReadWrite + Unpin + Send> = if parsed.https {
-        let server_name =
-            ServerName::try_from(parsed.host.clone()).map_err(|_| FailureCode::InvalidConfig)?;
+        let server_name = match ServerName::try_from(parsed.host.clone()) {
+            Ok(name) => name,
+            Err(_) => fail!(FailureCode::InvalidConfig),
+        };
         let connector = TlsConnector::from(Arc::clone(&TLS_CONFIG));
-        let tls = tokio::time::timeout(timeouts.first_byte, connector.connect(server_name, stream))
-            .await
-            .map_err(|_| FailureCode::TlsResetAfterHello)?
-            .map_err(|_| FailureCode::TlsCertMismatch)?;
+        let tls =
+            match tokio::time::timeout(timeouts.first_byte, connector.connect(server_name, stream))
+                .await
+            {
+                Err(_) => fail!(FailureCode::TlsResetAfterHello),
+                Ok(Err(_)) => fail!(FailureCode::TlsCertMismatch),
+                Ok(Ok(tls)) => tls,
+            };
         Box::new(tls)
     } else {
         Box::new(stream)
@@ -217,9 +259,9 @@ pub async fn fetch_via_tor(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: BridgeHop-verify\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         parsed.path, parsed.host
     );
-    io.write_all(request.as_bytes())
-        .await
-        .map_err(|_| FailureCode::CircuitFailed)?;
+    if io.write_all(request.as_bytes()).await.is_err() {
+        fail!(FailureCode::CircuitFailed);
+    }
 
     let mut buf: Vec<u8> = Vec::new();
     let mut first_byte_ms = None;
@@ -230,23 +272,51 @@ pub async fn fetch_via_tor(
         let mut chunk = [0u8; 16384];
         let read = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(FailureCode::Cancelled),
+            _ = cancel.cancelled() => {
+                trace.end = TransferEnd::Cancelled;
+                trace.samples.push(TransferSample {
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    bytes: body_len(&buf, header_end),
+                });
+                fail!(FailureCode::Cancelled)
+            },
             r = tokio::time::timeout(timeouts.data_stall, io.read(&mut chunk)) => r,
         };
         let n = match read {
             Err(_) => {
                 // No bytes for the whole stall window.
-                let body_bytes = body_len(&buf, header_end);
-                return Err(FailureCode::DataStall { bytes: body_bytes });
+                trace.end = TransferEnd::Stalled;
+                trace.samples.push(TransferSample {
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    bytes: body_len(&buf, header_end),
+                });
+                fail!(FailureCode::DataStall {
+                    bytes: body_len(&buf, header_end),
+                });
             }
-            Ok(Ok(0)) => break,
+            Ok(Ok(0)) => {
+                // Clean EOF: completed iff the expected body arrived.
+                trace.end = if content_length
+                    .map(|cl| body_len(&buf, header_end) >= cl)
+                    .unwrap_or(body_len(&buf, header_end) >= max_bytes)
+                {
+                    TransferEnd::Completed
+                } else {
+                    TransferEnd::Reset
+                };
+                break;
+            }
             Ok(Ok(n)) => n,
-            Ok(Err(_)) => break,
+            Ok(Err(_)) => {
+                trace.end = TransferEnd::Reset;
+                break;
+            }
         };
         if first_byte_ms.is_none() {
             first_byte_ms = Some(started.elapsed().as_millis() as u64);
             if started.elapsed() > timeouts.first_byte {
-                return Err(FailureCode::DataStall { bytes: 0 });
+                trace.end = TransferEnd::Stalled;
+                fail!(FailureCode::DataStall { bytes: 0 });
             }
         }
         buf.extend_from_slice(&chunk[..n]);
@@ -255,9 +325,20 @@ pub async fn fetch_via_tor(
                 header_end = Some(pos + 4);
                 status = parse_status(&buf[..pos]).unwrap_or(0);
                 content_length = parse_content_length(&buf[..pos]);
+                if let Some(cl) = content_length {
+                    trace.expected_bytes = cl.min(max_bytes);
+                }
             }
         }
+        // A4 byte curve: one sample per read, body bytes only.
+        if trace.samples.len() < 4096 {
+            trace.samples.push(TransferSample {
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                bytes: body_len(&buf, header_end),
+            });
+        }
         if body_len(&buf, header_end) >= max_bytes {
+            trace.end = TransferEnd::Completed;
             break;
         }
         // A complete body per Content-Length ends the fetch even if the
@@ -265,22 +346,27 @@ pub async fn fetch_via_tor(
         // misclassify a finished transfer as a data stall.
         if let Some(cl) = content_length {
             if body_len(&buf, header_end) >= cl {
+                trace.end = TransferEnd::Completed;
                 break;
             }
         }
         if buf.len() as u64 > max_bytes + 65536 {
+            trace.end = TransferEnd::Completed;
             break;
         }
     }
     let body_start = header_end.unwrap_or(buf.len());
     let body = buf[body_start..].to_vec();
-    Ok(FetchOutcome {
+    let outcome = FetchOutcome {
         status,
         bytes: body.len() as u64,
         body,
         first_byte_ms,
         duration_ms: started.elapsed().as_millis() as u64,
-    })
+        samples: trace.samples.clone(),
+        end: Some(trace.end),
+    };
+    (Ok(outcome), trace)
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -320,6 +406,16 @@ pub struct DataStageOutcome {
     pub first_byte_ms: Option<u64>,
     pub throughput_bps: Option<u64>,
     pub attempts: u32,
+    /// A4 classification of the payload transfer (hypothesis, §9.3).
+    pub profile: Option<CutProfile>,
+}
+
+/// S4 failure with the A4 profile of the failed transfer attached, so a
+/// stall/reset classification survives into the record (A4).
+#[derive(Debug, Clone)]
+pub struct DataStageError {
+    pub code: FailureCode,
+    pub profile: Option<CutProfile>,
 }
 
 /// S4: confirm Tor use, then download the payload; one retry on a new
@@ -329,7 +425,7 @@ pub async fn run_data_stage(
     opts: &VerifyOptions,
     timeouts: &Timeouts,
     cancel: &CancellationToken,
-) -> Result<DataStageOutcome, FailureCode> {
+) -> Result<DataStageOutcome, DataStageError> {
     let mut outcome = DataStageOutcome::default();
     // Tor-use confirmation (best effort: a check-endpoint failure alone
     // does not fail S4 if payload bytes flow, but IsTor=false does).
@@ -339,20 +435,70 @@ pub async fn run_data_stage(
         }
     }
     if outcome.is_tor == Some(false) {
-        return Err(FailureCode::CircuitFailed);
+        return Err(DataStageError {
+            code: FailureCode::CircuitFailed,
+            profile: None,
+        });
     }
     let mut last_err = FailureCode::CircuitFailed;
     for (attempt, url) in [&opts.payload_url, &opts.fallback_url].iter().enumerate() {
         outcome.attempts = attempt as u32 + 1;
-        match fetch_via_tor(socks, url, opts.payload_bytes, timeouts, cancel).await {
+        let (result, mut trace) =
+            fetch_via_tor_traced(socks, url, opts.payload_bytes, timeouts, cancel).await;
+        match result {
             Ok(fetch) if fetch.status == 200 && fetch.bytes > 0 => {
                 outcome.bytes = fetch.bytes;
                 outcome.first_byte_ms = fetch.first_byte_ms;
                 outcome.throughput_bps =
                     Some(fetch.bytes.saturating_mul(1000) / fetch.duration_ms.max(1));
+                // A4 soak (consented, capped by the caller): keep
+                // transferring payload chunks until the soak deadline;
+                // the aggregate curve is what gets classified, so a
+                // delayed cut minutes in still shows its byte offset.
+                if !opts.soak.is_zero() {
+                    let soak_started = Instant::now();
+                    let mut total = fetch.bytes;
+                    while soak_started.elapsed() < opts.soak && !cancel.is_cancelled() {
+                        let (chunk_result, chunk_trace) =
+                            fetch_via_tor_traced(socks, url, opts.payload_bytes, timeouts, cancel)
+                                .await;
+                        let offset_ms =
+                            soak_started.elapsed().as_millis() as u64 + fetch.duration_ms;
+                        for sample in &chunk_trace.samples {
+                            trace.samples.push(TransferSample {
+                                elapsed_ms: offset_ms + sample.elapsed_ms,
+                                bytes: total + sample.bytes,
+                            });
+                        }
+                        match chunk_result {
+                            Ok(chunk) if chunk.bytes > 0 => {
+                                total += chunk.bytes;
+                                trace.expected_bytes = total;
+                            }
+                            Ok(_) => {
+                                trace.end = TransferEnd::Reset;
+                                break;
+                            }
+                            Err(FailureCode::Cancelled) => {
+                                trace.end = TransferEnd::Cancelled;
+                                break;
+                            }
+                            Err(_) => {
+                                trace.end = chunk_trace.end;
+                                break;
+                            }
+                        }
+                    }
+                    if trace.end == TransferEnd::Completed {
+                        trace.expected_bytes = total;
+                    }
+                    outcome.bytes = total;
+                }
+                outcome.profile = Some(classify_transfer(&trace));
                 return Ok(outcome);
             }
             Ok(fetch) => {
+                outcome.profile = Some(classify_transfer(&trace));
                 last_err = if fetch.bytes == 0 {
                     FailureCode::DataStall { bytes: 0 }
                 } else {
@@ -360,12 +506,19 @@ pub async fn run_data_stage(
                 };
             }
             Err(e) => {
+                outcome.profile = Some(classify_transfer(&trace));
                 if e == FailureCode::Cancelled {
-                    return Err(e);
+                    return Err(DataStageError {
+                        code: e,
+                        profile: outcome.profile.clone(),
+                    });
                 }
                 last_err = e;
             }
         }
     }
-    Err(last_err)
+    Err(DataStageError {
+        code: last_err,
+        profile: outcome.profile,
+    })
 }

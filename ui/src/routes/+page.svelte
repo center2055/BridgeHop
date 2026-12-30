@@ -5,6 +5,9 @@
     startScan,
     cancelScan,
     onScanProgress,
+    onScanStarted,
+    onScanDone,
+    scanState,
     fetchBridges,
     exportBridges,
     saveTextFile,
@@ -30,7 +33,12 @@
   // Persist the scan across navigation: leaving for Library and coming back would otherwise
   // remount this page and wipe the results. We stash the input/results/source in sessionStorage.
   const SCAN_KEY = 'bridgehop-scan';
-  function loadSaved(): { linesText?: string; results?: ScanResult[]; loadedSource?: string | null } | null {
+  function loadSaved(): {
+    linesText?: string;
+    results?: ScanResult[];
+    loadedSource?: string | null;
+    runId?: number;
+  } | null {
     if (typeof sessionStorage === 'undefined') return null;
     try {
       return JSON.parse(sessionStorage.getItem(SCAN_KEY) ?? 'null');
@@ -49,7 +57,9 @@
   let scanning = $state(false);
   let results = $state<ScanResult[]>(saved?.results ?? []);
   let error = $state<string | null>(null);
-  let unlisten: (() => void) | null = null;
+  // D9: the run this page is reconciled with. Progress events from any
+  // other run are dropped; mount-restore adopts the backend snapshot.
+  let currentRunId = $state(saved?.runId ?? 0);
 
   // Source loading
   let sourceTransport = $state('all');
@@ -62,6 +72,21 @@
   // Deep-verify install prompt
   let deepModalOpen = $state(false);
   let deepPtDir = $state('');
+
+  // D17 virtualisation: only the visible window of rows is rendered,
+  // however large the scan. Fixed row height + spacer rows keep the
+  // scrollbar honest; overscan hides pop-in while scrolling.
+  const ROW_H = 42;
+  const VIEWPORT_H = 480;
+  const OVERSCAN = 8;
+  let scrollTop = $state(0);
+  const windowStart = $derived(
+    Math.max(0, Math.floor(scrollTop / ROW_H) - OVERSCAN)
+  );
+  const windowEnd = $derived(
+    Math.min(results.length, Math.ceil((scrollTop + VIEWPORT_H) / ROW_H) + OVERSCAN)
+  );
+  const visibleResults = $derived(results.slice(windowStart, windowEnd));
 
   const summary = $derived.by(() => {
     const s = { total: results.length, working: 0, reachable: 0, slow: 0, fronted: 0, unreachable: 0, unparsed: 0 };
@@ -85,8 +110,11 @@
   // regardless of scan size.
   let pendingResults: ScanResult[] = [];
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
-  function queueResult(r: ScanResult) {
-    pendingResults.push(r);
+  function queueResult(event: { run_id: number; result: ScanResult }) {
+    // D9: drop late events from a previous scan.
+    if (currentRunId !== 0 && event.run_id !== currentRunId) return;
+    if (currentRunId === 0) currentRunId = event.run_id;
+    pendingResults.push(event.result);
     if (flushTimer === null) {
       flushTimer = setTimeout(() => {
         flushTimer = null;
@@ -98,22 +126,52 @@
     }
   }
 
+  const unlisteners: (() => void)[] = [];
   onMount(async () => {
     if (!inTauri()) return;
     try {
-      unlisten = await onScanProgress(queueResult);
+      unlisteners.push(await onScanProgress(queueResult));
+      unlisteners.push(
+        await onScanStarted((event) => {
+          currentRunId = event.run_id;
+          scanning = true;
+        })
+      );
+      unlisteners.push(
+        await onScanDone((event) => {
+          if (event.run_id === currentRunId) scanning = false;
+        })
+      );
+      // D9 mount-restore: reconcile with the backend snapshot. If a
+      // scan is still running (user navigated away and back), adopt its
+      // run id, results-so-far and the Stop button state; if it finished
+      // while away, adopt its final results. Session storage is only a
+      // fallback when the backend has no snapshot.
+      const snapshot = await scanState();
+      if (snapshot.run_id !== 0) {
+        currentRunId = snapshot.run_id;
+        scanning = snapshot.running;
+        if (snapshot.results.length > 0 || snapshot.running) {
+          results = snapshot.results;
+        }
+      }
     } catch (e) {
       error = String(e);
     }
   });
 
-  onDestroy(() => unlisten?.());
+  onDestroy(() => {
+    for (const unlisten of unlisteners) unlisten();
+  });
 
   // Save the scan whenever it changes, so returning to this page restores it.
   $effect(() => {
     if (typeof sessionStorage === 'undefined') return;
     try {
-      sessionStorage.setItem(SCAN_KEY, JSON.stringify({ linesText, results, loadedSource }));
+      sessionStorage.setItem(
+        SCAN_KEY,
+        JSON.stringify({ linesText, results, loadedSource, runId: currentRunId })
+      );
     } catch {
       /* ignore storage quota / serialization errors */
     }
@@ -484,6 +542,10 @@
   </div>
 
   <section class="card table-card">
+    <div
+      class="results-scroll"
+      style="max-height: {VIEWPORT_H}px"
+      onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
     <table>
       <thead>
         <tr>
@@ -495,7 +557,12 @@
         </tr>
       </thead>
       <tbody>
-        {#each results as r, i (i)}
+        {#if windowStart > 0}
+          <tr class="spacer" aria-hidden="true">
+            <td colspan="5" style="height: {windowStart * ROW_H}px"></td>
+          </tr>
+        {/if}
+        {#each visibleResults as r, i (windowStart + i)}
           <tr>
             <td class="col-ping">
               <span class={badgeClass(r.reachability)} title={r.detail}>
@@ -527,8 +594,14 @@
             </td>
           </tr>
         {/each}
+        {#if windowEnd < results.length}
+          <tr class="spacer" aria-hidden="true">
+            <td colspan="5" style="height: {(results.length - windowEnd) * ROW_H}px"></td>
+          </tr>
+        {/if}
       </tbody>
     </table>
+    </div>
   </section>
 {:else}
   <section class="empty">
@@ -712,6 +785,21 @@
 
   .table-card {
     overflow: hidden;
+  }
+  .results-scroll {
+    overflow-y: auto;
+  }
+  .results-scroll thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+  }
+  .results-scroll tbody tr {
+    height: 42px;
+  }
+  .results-scroll tr.spacer td {
+    padding: 0;
+    border-bottom: none;
   }
   table {
     width: 100%;

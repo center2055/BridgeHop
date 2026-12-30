@@ -365,7 +365,7 @@ mod tests {
         let err = run_data_stage(socks, &opts, &short_timeouts(), &cancel)
             .await
             .unwrap_err();
-        assert!(matches!(err, FailureCode::DataStall { .. }));
+        assert!(matches!(err.code, FailureCode::DataStall { .. }));
     }
 
     #[tokio::test]
@@ -390,7 +390,7 @@ mod tests {
         let err = run_data_stage(socks, &opts, &short_timeouts(), &cancel)
             .await
             .unwrap_err();
-        assert_eq!(err, FailureCode::CircuitFailed);
+        assert_eq!(err.code, FailureCode::CircuitFailed);
     }
 
     #[test]

@@ -659,6 +659,13 @@ async fn drive_tor(
             record.bytes = outcome.bytes;
             record.first_byte_ms = outcome.first_byte_ms;
             record.throughput_bps = outcome.throughput_bps;
+            if let Some(profile) = &outcome.profile {
+                record.log(format!(
+                    "A4 profile {:?} at_bytes={:?}: {}",
+                    profile.class, profile.at_bytes, profile.hypothesis
+                ));
+            }
+            record.profile = outcome.profile;
             ev.record(StageRecord::new(
                 Stage::Data,
                 StageStatus::Passed,
@@ -670,7 +677,15 @@ async fn drive_tor(
                 ),
             ));
         }
-        Err(code) => {
+        Err(err) => {
+            let code = err.code;
+            if let Some(profile) = &err.profile {
+                record.log(format!(
+                    "A4 profile {:?} at_bytes={:?}: {}",
+                    profile.class, profile.at_bytes, profile.hypothesis
+                ));
+            }
+            record.profile = err.profile;
             if code == FailureCode::Cancelled {
                 ev.cancelled = true;
             }

@@ -225,3 +225,26 @@ fmt 0, clippy -D warnings 0, tests 111, deny ok, UI check/build
 green still UNVERIFIED until parent pushes + rerun, but both
 the clippy and test steps are now reproduced green locally for
 the Windows target.
+
+### Remaining-open sweep (after PR #1 CI all-green)
+
+- A4 cut/throttle profiler: byte-curve classifier (slow / stalled-at-N /
+  reset / delayed-cut) wired into S4 records; consented larger payload
+  (8 MiB cap) + 5-min soak in `verify` CLI.
+- A6 parameter lab: one-parameter variants (front/url/servername/
+  utls-imitate), cap 12, never eliminates on cheap probe; `param-lab`
+  CLI dry-run default, `--run --consent` verifies.
+- A7 country hints: Moat circumvention/settings client (shapes verified
+  vs Tor Browser + rdsys), consent-gated, 7-day cache, local results
+  win; `country-hints` CLI. Offline tests only; live fetch UNVERIFIED.
+- D17 virtualised scan list; D9 mount-restore via backend scan snapshot
+  + run-id events (stale events dropped, Stop state restored).
+- A9 managed connect: isolated tor per bridge with health checks,
+  failover and backoff restarts (`connect --bridges`); external
+  `--socks` mode kept. Real-tor managed run UNVERIFIED (no bundle).
+- A8 Arti evaluated and deferred with evidence (DECISIONS #9):
+  506-package tree, cargo deny fails, pre-1.0 APIs. NOT-PRESENT.
+- Gates: fmt 0, clippy core+cli -D warnings 0, tests 121 passed /
+  1 live ignored, cargo deny ok, UI locales 8x190 check/build 0/0,
+  Termux 103/103. Windows-gnu clippy NOT RUN (zig absent); PR CI is
+  the Windows proof after parent push.

@@ -220,14 +220,45 @@ export async function cancelScan(): Promise<void> {
   await invoke('cancel_scan');
 }
 
-/** Subscribe to per-bridge results streamed during a scan. */
-export function onScanProgress(callback: (result: ScanResult) => void): Promise<UnlistenFn> {
-  return listen<ScanResult>('scan-progress', (event) => callback(event.payload));
+/** scan-progress payload: run id + result (D9 reconciliation). */
+export interface ScanProgressEvent {
+  run_id: number;
+  result: ScanResult;
 }
 
-/** Subscribe to scan completion (payload = number of results). */
-export function onScanDone(callback: (count: number) => void): Promise<UnlistenFn> {
-  return listen<number>('scan-done', (event) => callback(event.payload));
+/** scan-started / scan-done payload. */
+export interface ScanRunEvent {
+  run_id: number;
+  count: number;
+}
+
+/** Latest scan snapshot for mount-restore (D9). */
+export interface ScanSnapshot {
+  run_id: number;
+  running: boolean;
+  results: ScanResult[];
+}
+
+/** Subscribe to per-bridge results streamed during a scan. */
+export function onScanProgress(
+  callback: (event: ScanProgressEvent) => void
+): Promise<UnlistenFn> {
+  return listen<ScanProgressEvent>('scan-progress', (event) => callback(event.payload));
+}
+
+/** Subscribe to scan start (payload carries the new run id). */
+export function onScanStarted(callback: (event: ScanRunEvent) => void): Promise<UnlistenFn> {
+  return listen<ScanRunEvent>('scan-started', (event) => callback(event.payload));
+}
+
+/** Subscribe to scan completion. */
+export function onScanDone(callback: (event: ScanRunEvent) => void): Promise<UnlistenFn> {
+  return listen<ScanRunEvent>('scan-done', (event) => callback(event.payload));
+}
+
+/** Fetch the latest scan snapshot to reconcile state on mount (D9). */
+export async function scanState(): Promise<ScanSnapshot> {
+  return invoke<ScanSnapshot>('scan_state');
 }
 
 /** Mirrors core `verify::VerifyRecord` (SPEC §7.4). */
@@ -258,6 +289,15 @@ export interface VerifyRecord {
   representative: boolean;
   timestamp_unix: number;
   session_id: string;
+  profile?: {
+    class: string;
+    at_bytes: number | null;
+    bytes: number;
+    expected_bytes: number;
+    duration_ms: number;
+    throughput_bps: number | null;
+    hypothesis: string;
+  } | null;
   flight: string[];
 }
 

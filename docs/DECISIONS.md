@@ -32,3 +32,26 @@ features → speed (SPEC §0).
 8. **No push/merge/publish in this milestone.** Local branch commits only;
    PR creation was explicitly requested by the owner and is executed by the
    parent agent via the GitHub connector. Signing/secrets untouched.
+9. **A8 Arti second opinion: NOT-PRESENT, evaluated 2026-12-30.**
+   Official docs (docs.rs arti-client 0.49.0, checked 2026-12-30):
+   `TorClient::create_bootstrapped`, bridges via `config::BridgesConfig`,
+   features `bridge-client` + `pt-client` (PT binaries still external);
+   APIs explicitly not yet stable, bridge/pt feature APIs outside semver
+   guarantees. Measured cost in a scratch crate: `cargo add arti-client
+   --features bridge-client,pt-client` locks **506 packages** for the
+   arti tree alone, and `cargo deny check` with this repo's deny.toml
+   **fails** (advisories + licenses) on that tree. Binary size is
+   BridgeHop's #1 constraint (workspace release profile) and the CLI/
+   mobile shells share core, so embedding Arti now would bloat every
+   shell and break gate G2 for an optional second opinion. Decision:
+   keep A8 NOT-PRESENT; revisit when arti-client reaches 1.x or deny
+   passes without new exceptions. No Arti API is invented or stubbed.
+10. **A7 country hints are ordering-only and consent-gated.** Endpoint
+    and shapes verified 2026-12-30 against Tor Browser's Moat module
+    (request `{transports, country}` to `circumvention/settings`) and
+    rdsys moat types (`CircumventionSettings{settings, country}`,
+    `BridgeSettings{type, source, bridge_strings}`, errors
+    `{errors:[{code, detail}]}`, 406 = country undetermined). Direct
+    HTTPS may itself be blocked where hints matter most; a fetch failure
+    is a hint failure, never bridge evidence. Local S4 results always
+    outrank hints.

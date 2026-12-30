@@ -6,7 +6,7 @@ use bridgehop_core::io::{export, ExportFormat};
 use bridgehop_core::sources::{self, FetchResult, Selection};
 use bridgehop_core::store::{Reliability, RunMeta, RunSummary, Store};
 use bridgehop_core::{parse_bridge_lines, scan_bridges, ScanOptions, ScanResult};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::mpsc;
@@ -28,6 +28,21 @@ pub struct ScanRequest {
     /// Optional label for where these bridges came from (e.g. a source URL or "manual").
     #[serde(default)]
     pub source: Option<String>,
+}
+
+/// `scan-progress` event payload: run id + result (D9 reconciliation —
+/// the UI drops events from any run but the current one).
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanProgressEvent {
+    pub run_id: u64,
+    pub result: ScanResult,
+}
+
+/// `scan-started` / `scan-done` payload.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanRunEvent {
+    pub run_id: u64,
+    pub count: usize,
 }
 
 /// Parse and scan the supplied bridge lines, streaming each result as a `scan-progress` event
@@ -52,12 +67,27 @@ pub async fn start_scan(
 
     let cancel = CancellationToken::new();
     let run_id = state.begin(cancel.clone());
+    let _ = app.emit(
+        "scan-started",
+        ScanRunEvent {
+            run_id,
+            count: bridges.len(),
+        },
+    );
 
     let (tx, mut rx) = mpsc::channel::<ScanResult>(64);
     let emitter = app.clone();
+    let snapshot = state.snapshot_handle();
     let forward = tokio::spawn(async move {
         while let Some(result) = rx.recv().await {
-            let _ = emitter.emit("scan-progress", &result);
+            // Record into the mount-restore snapshot as results stream
+            // (only for this run; stale runs are dropped, D9).
+            if let Ok(mut guard) = snapshot.lock() {
+                if guard.run_id == run_id && guard.running {
+                    guard.results.push(result.clone());
+                }
+            }
+            let _ = emitter.emit("scan-progress", ScanProgressEvent { run_id, result });
         }
     });
 
@@ -84,8 +114,20 @@ pub async fn start_scan(
         .await;
     }
 
-    let _ = app.emit("scan-done", results.len());
+    let _ = app.emit(
+        "scan-done",
+        ScanRunEvent {
+            run_id,
+            count: results.len(),
+        },
+    );
     Ok(results)
+}
+
+/// Latest scan snapshot for UI mount-restore (D9).
+#[tauri::command]
+pub fn scan_state(state: State<'_, AppState>) -> crate::state::ScanSnapshot {
+    state.snapshot()
 }
 
 /// Cancel the in-flight scan, if any.
