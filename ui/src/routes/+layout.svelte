@@ -6,6 +6,7 @@
   import Icon from '$lib/Icon.svelte';
   import { t, initLocale } from '$lib/i18n.svelte';
   import { initTheme } from '$lib/theme.svelte';
+  import { initPrefs, runBackgroundRecheckIfDue } from '$lib/prefs.svelte';
   import { inTauri, openExternal } from '$lib/ipc';
   import {
     initAutoUpdate,
@@ -55,6 +56,12 @@
     initLocale();
     initTheme();
     initAutoUpdate();
+    initPrefs();
+    // A12 background re-check: in-app timer only (no OS scheduler); the
+    // settings UI labels it as running only while the app is open.
+    const recheckTimer = setInterval(() => {
+      void runBackgroundRecheckIfDue();
+    }, 60_000);
 
     // The window starts hidden (no blank/white flash); reveal it now that the UI is rendered.
     if (inTauri()) {
@@ -81,7 +88,10 @@
       }
     };
     window.addEventListener('contextmenu', onContextMenu);
-    return () => window.removeEventListener('contextmenu', onContextMenu);
+    return () => {
+      window.removeEventListener('contextmenu', onContextMenu);
+      clearInterval(recheckTimer);
+    };
   });
 
   function isActive(href: string): boolean {

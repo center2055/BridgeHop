@@ -273,3 +273,26 @@ the Windows target.
   main, byte-identical workflows).
 - Gates: fmt 0, clippy -D warnings 0, tests 165+16 passed/1 ignored,
   deny ok, UI 8×190 check/build 0/0, Termux 103/103, shellcheck 0.
+
+### Final microscopic sweep (D2/D8/D10/D11/D15/D20/D21/D22/T1/T5/A12)
+
+- D2/D10/D21 sources: per-transport success/cache merge-stale,
+  freshest-valid mirrors (Last-Modified + grace), redirect policy
+  (max 5, https downgrade refused), streamed body cap, consented
+  Moat circumvention/builtin refresh wired to
+  `sources --refresh-builtins --consent`, concurrent groups.
+- D8/D22/T1/T5 scan: CMETHOD discovery for obfs4/snowflake/meek/
+  webtunnel with typed unsupported, process-tree kill (unix pgid /
+  windows taskkill /T), bounded queue + fixed workers, post-DNS
+  SSRF/private-target blocking, torrc addr:port collapse + report.
+- D11/D15/A12/D20: transactional migration framework with rollback
+  test, UI import normalisation diff (8 locales x211), discreet
+  mode + data budget + opt-in in-app background re-check (defaults
+  off), CSP/capabilities config validation test (runtime UNVERIFIED).
+- TRACEABILITY consolidated to one current row per ID: 86 IDs =
+  64 FIXED (74.4%), 18 PARTIAL, 1 NOT-PRESENT (A8 Arti),
+  2 UNVERIFIED (G6/G7), 1 HARDWARE-PENDING (G8). Every remaining
+  blocker is external: owner workflow-apply, live S4, phone/Iran.
+- Gates: fmt 0, clippy -D warnings 0, 201+16 tests passed/1 ignored,
+  cargo deny ok, UI 8x211 check/build 0/0, Termux 103/103,
+  shellcheck 0.

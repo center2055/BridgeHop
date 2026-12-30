@@ -180,9 +180,25 @@ export async function saveTextFile(name: string, contents: string): Promise<stri
   return invoke<string | null>('save_text_file', { name, contents });
 }
 
-/** Open a file picker and parse bridge lines from the chosen file. Returns lines, or null if cancelled. */
-export async function importBridgesFile(): Promise<string[] | null> {
-  return invoke<string[] | null>('import_bridges_file');
+/** D15 normalisation-diff summary returned with a file import. */
+export interface ImportReport {
+  lines: string[];
+  total: number;
+  changed: number;
+  duplicates_removed: number;
+  skipped: number;
+  digits_converted: number;
+  invisible_removed: number;
+  punctuation_fixed: number;
+  bridge_prefix_removed: number;
+  whitespace_fixed: number;
+  json: boolean;
+}
+
+/** Open a file picker and parse bridge lines from the chosen file.
+ *  Returns the lines plus what normalisation changed, or null if cancelled. */
+export async function importBridgesFile(): Promise<ImportReport | null> {
+  return invoke<ImportReport | null>('import_bridges_file');
 }
 
 /** Render a bridge line as an SVG QR code. */

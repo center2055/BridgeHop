@@ -30,20 +30,108 @@ struct ImportEnvelope {
     bridges: Vec<Bridge>,
 }
 
+/// Result of an export plus the warnings a caller should surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportReport {
+    /// The rendered export text.
+    pub text: String,
+    /// Human-readable warnings (also embedded as a comment in torrc text).
+    pub warnings: Vec<String>,
+    /// T5: how many torrc lines were omitted because an earlier line
+    /// shared the same non-fronted `addr:port` (Tor keeps only the last
+    /// such `Bridge` line, so emitting both would silently drop one).
+    pub omitted_addr_port_duplicates: usize,
+}
+
 /// Render bridge lines in the requested format.
+///
+/// T5: torrc export emits at most one line per non-fronted `addr:port`
+/// (the last one, mirroring Tor, which keeps only the last `Bridge` line
+/// sharing an `addr:port`), preceded by a `#` warning comment with the
+/// omitted count when any line was collapsed. Fronted transports are
+/// exempt — their endpoint is a shared documentation placeholder, so
+/// distinct snowflake/meek/webtunnel lines legitimately share it and all
+/// are kept. Plain and JSON export preserve every distinct line exactly
+/// as given; use [`export_with_report`] to surface the warning count in
+/// the UI/CLI instead of only inside the torrc text.
 pub fn export(lines: &[String], format: ExportFormat) -> String {
+    export_with_report(lines, format).text
+}
+
+/// [`export`] plus structured warnings (T5 collapse count for torrc).
+pub fn export_with_report(lines: &[String], format: ExportFormat) -> ExportReport {
     match format {
-        ExportFormat::Plain => lines.join("\n"),
-        ExportFormat::Torrc => lines
-            .iter()
-            .map(|line| format!("Bridge {line}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        ExportFormat::Plain => ExportReport {
+            text: lines.join("\n"),
+            warnings: Vec::new(),
+            omitted_addr_port_duplicates: 0,
+        },
+        ExportFormat::Torrc => export_torrc(lines),
         ExportFormat::Json => {
             let bridges: Vec<Bridge> = lines.iter().filter_map(|l| parse_bridge_line(l)).collect();
-            serde_json::to_string_pretty(&ExportEnvelope { bridges: &bridges }).unwrap_or_default()
+            ExportReport {
+                text: serde_json::to_string_pretty(&ExportEnvelope { bridges: &bridges })
+                    .unwrap_or_default(),
+                warnings: Vec::new(),
+                omitted_addr_port_duplicates: 0,
+            }
         }
     }
+}
+
+/// Torrc rendering with T5 `addr:port` collapse (see [`export`]).
+fn export_torrc(lines: &[String]) -> ExportReport {
+    use std::collections::HashMap;
+
+    // Last index per non-fronted addr:port — Tor keeps the last Bridge
+    // line for an addr:port, so earlier distinct lines at the same
+    // addr:port (different cert/fingerprint/transport) would be silently
+    // ignored by Tor; omit them here and say how many. Unparseable lines
+    // and fronted placeholder endpoints are never collapsed.
+    let mut last_at_addr_port: HashMap<(String, u16), usize> = HashMap::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(key) = torrc_collapse_key(line) {
+            last_at_addr_port.insert(key, index);
+        }
+    }
+    let mut omitted = 0usize;
+    let mut rows: Vec<String> = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(key) = torrc_collapse_key(line) {
+            if last_at_addr_port.get(&key) != Some(&index) {
+                omitted += 1;
+                continue;
+            }
+        }
+        rows.push(format!("Bridge {line}"));
+    }
+    let mut warnings = Vec::new();
+    if omitted > 0 {
+        let warning = format!(
+            "{omitted} duplicate addr:port bridge line(s) omitted: Tor keeps only \
+             the last Bridge line per addr:port; the omitted line(s) remain in \
+             plain/JSON export"
+        );
+        rows.insert(0, format!("# BridgeHop warning: {warning}"));
+        warnings.push(warning);
+    }
+    ExportReport {
+        text: rows.join("\n"),
+        warnings,
+        omitted_addr_port_duplicates: omitted,
+    }
+}
+
+/// T5 collapse key for a line: its endpoint `addr:port` for non-fronted
+/// transports. Fronted lines (shared placeholder endpoint) and lines that
+/// do not parse to an endpoint have no key and are always kept.
+fn torrc_collapse_key(line: &str) -> Option<(String, u16)> {
+    let bridge = parse_bridge_line(line)?;
+    if bridge.transport.is_fronted() {
+        return None;
+    }
+    let endpoint = bridge.endpoint?;
+    Some((endpoint.host, endpoint.port))
 }
 
 /// Parse bridges from arbitrary imported text: JSON (from a previous export) or plain/torrc lines.
@@ -274,5 +362,91 @@ mod tests {
     fn qr_svg_produces_svg() {
         let svg = qr_svg(LINE).unwrap();
         assert!(svg.contains("<svg"));
+    }
+
+    #[test]
+    fn torrc_export_collapses_same_addr_port_keeping_last() {
+        // T5: Tor keeps only the last Bridge line per addr:port, so torrc
+        // export must emit one per addr:port with a warning count, while
+        // plain/JSON preserve every distinct line.
+        let fp = "A7E7616C91B2FD83005B986A816EE9365F1360F4";
+        let lines = vec![
+            format!("obfs4 1.2.3.4:443 {fp} cert=AAA iat-mode=0"),
+            format!("obfs4 5.6.7.8:443 {fp} cert=BBB iat-mode=0"),
+            // Same addr:port as the first, different cert: Tor would keep
+            // only this one.
+            format!("obfs4 1.2.3.4:443 {fp} cert=CCC iat-mode=1"),
+            // Same addr, different port: distinct, kept.
+            format!("obfs4 1.2.3.4:8443 {fp} cert=DDD iat-mode=0"),
+        ];
+        let report = export_with_report(&lines, ExportFormat::Torrc);
+        assert_eq!(report.omitted_addr_port_duplicates, 1);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(
+            report.warnings[0].contains("1 duplicate"),
+            "{}",
+            report.warnings[0]
+        );
+        let bridge_rows: Vec<&str> = report
+            .text
+            .lines()
+            .filter(|l| l.starts_with("Bridge "))
+            .collect();
+        assert_eq!(bridge_rows.len(), 3, "{}", report.text);
+        assert!(
+            report.text.contains("cert=CCC"),
+            "last wins: {}",
+            report.text
+        );
+        assert!(!report.text.contains("cert=AAA"), "{}", report.text);
+        assert!(report.text.contains("cert=BBB"));
+        assert!(report.text.contains("cert=DDD"));
+        assert!(
+            report.text.starts_with("# BridgeHop warning: 1 duplicate"),
+            "{}",
+            report.text
+        );
+        // The plain export() API carries the same collapse + warning.
+        assert_eq!(export(&lines, ExportFormat::Torrc), report.text);
+        // Distinct lines are preserved elsewhere.
+        let plain = export_with_report(&lines, ExportFormat::Plain);
+        assert_eq!(plain.omitted_addr_port_duplicates, 0);
+        assert_eq!(plain.text.lines().count(), 4);
+        assert!(plain.text.contains("cert=AAA") && plain.text.contains("cert=CCC"));
+        let json = export_with_report(&lines, ExportFormat::Json);
+        assert_eq!(json.omitted_addr_port_duplicates, 0);
+        assert_eq!(import(&json.text).len(), 4);
+        // Importing the collapsed torrc yields exactly the kept bridges.
+        assert_eq!(import(&report.text).len(), 3);
+    }
+
+    #[test]
+    fn torrc_export_keeps_fronted_placeholder_duplicates() {
+        // T5 exemption: fronted lines share a documentation placeholder
+        // addr:port by design; collapsing them would destroy the list.
+        let fp = "2B280B23E1107BB62ABFC40DDCC8824814F80A72";
+        let lines = vec![
+            format!(
+                "snowflake 192.0.2.3:80 {fp} url=https://broker-a.example/ fronts=front-a.example"
+            ),
+            format!(
+                "snowflake 192.0.2.3:80 {fp} url=https://broker-b.example/ fronts=front-b.example"
+            ),
+            format!("webtunnel [2001:db8::1]:443 {fp} url=https://wt-a.example/"),
+            format!("webtunnel [2001:db8::1]:443 {fp} url=https://wt-b.example/"),
+        ];
+        let report = export_with_report(&lines, ExportFormat::Torrc);
+        assert_eq!(report.omitted_addr_port_duplicates, 0);
+        assert!(report.warnings.is_empty());
+        assert_eq!(report.text.lines().count(), 4);
+        assert!(!report.text.contains("warning"));
+    }
+
+    #[test]
+    fn torrc_export_without_duplicates_has_no_warning() {
+        let lines = vec![LINE.to_string()];
+        let report = export_with_report(&lines, ExportFormat::Torrc);
+        assert_eq!(report.omitted_addr_port_duplicates, 0);
+        assert_eq!(report.text, format!("Bridge {LINE}"));
     }
 }

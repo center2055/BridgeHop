@@ -88,7 +88,11 @@
       "importEmpty": "In dieser Datei wurden keine Bridges gefunden.",
       "desktopImport": "Das Importieren von Dateien ist nur in der Desktop-App verfügbar.",
       "copiedLine": "Bridge-Zeile in die Zwischenablage kopiert",
-      "noneToExport": "Keine funktionierenden Bridges zum Exportieren."
+      "noneToExport": "Keine funktionierenden Bridges zum Exportieren.",
+      "importDiff": "{count} Bridges importiert. Normalisierung änderte {changed} Zeile(n), entfernte {duplicates} Duplikat(e), übersprang {skipped} Leer-/Kommentarzeile(n).",
+      "importDiffDetail": "Was sich änderte: Ziffern auf {digits} Zeile(n) konvertiert, unsichtbare Zeichen/Backticks auf {invisible} entfernt, Vollbreiten-Zeichen auf {punctuation} korrigiert, „Bridge “-Präfix auf {prefix} entfernt, Leerraum auf {whitespace} korrigiert.",
+      "importDiffJson": "{count} Bridges aus JSON importiert. JSON-Exporte enthalten bereits normalisierte Zeilen, daher sind keine Änderungen pro Zeile anzeigbar.",
+      "pasteDiff": "Die Normalisierung ändert beim Scannen {changed} von {total} Zeile(n) (Ziffern {digits}, unsichtbare Zeichen {invisible}, Satzzeichen {punctuation}, „Bridge “-Präfix {prefix}, Leerraum {whitespace}); {skipped} Kommentarzeile(n) werden übersprungen. Ihr Text oben bleibt unverändert."
     },
     "clearLines": "Leeren",
     "bridgePlaceholder": "Bridge-Zeilen hier einfügen, eine pro Zeile. Beispiele:\n1.1.1.1:443 0123456789ABCDEF0123456789ABCDEF01234567\nobfs4 192.95.36.142:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=qUVQ0srL1JI/vO6V6m/24odNwesD iat-mode=1",
@@ -145,7 +149,24 @@
     "checkNow": "Jetzt prüfen",
     "upToDate": "Sie verwenden die neueste Version.",
     "updateAvailable": "Version {version} ist verfügbar.",
-    "checkFailed": "Updates konnten nicht geprüft werden. Bitte später erneut versuchen."
+    "checkFailed": "Updates konnten nicht geprüft werden. Bitte später erneut versuchen.",
+    "privacy": "Privatsphäre & Daten",
+    "discreet": "Diskreter Modus",
+    "discreetNote": "Verwischt Bridge-Zeilen und Endpunkte auf dem Bildschirm, bis Sie darüberfahren oder sie fokussieren. Netzwerkverkehr wird nicht verborgen.",
+    "dataBudget": "Monatliches Datenbudget für Hintergrundprüfungen (MB, 0 = aus)",
+    "dataBudgetNote": "Begrenzt den geschätzten Hintergrundprüfungs-Verkehr (ca. 16 KB pro Bridge). Manuelle Scans und Verifizierung werden nicht gezählt oder blockiert.",
+    "dataBudgetUsage": "Geschätzter Hintergrundverbrauch diesen Monat: {used} MB von {budget} MB.",
+    "backgroundRecheck": "Hintergrundprüfung (Opt-in)",
+    "backgroundRecheckNote": "Prüft bei geöffneter App periodisch Ihre besten Library-Bridges einzeln erneut. Es gibt keinen System-Scheduler: Nach dem Schließen läuft nichts. Standardmäßig aus.",
+    "recheckInterval": "Prüfung alle (Minuten, 15–1440)",
+    "recheckMaxBridges": "Bridges pro Prüfung (1–12)",
+    "recheckLast": "Letzte Hintergrundprüfung: {time} — {status}",
+    "recheckNever": "Noch keine Hintergrundprüfung gelaufen.",
+    "recheckStatusOk": "abgeschlossen",
+    "recheckStatusSkippedBudget": "übersprungen (Datenbudget erreicht)",
+    "recheckStatusSkippedRunning": "übersprungen (Scan lief)",
+    "recheckStatusEmpty": "übersprungen (Library leer)",
+    "recheckStatusError": "fehlgeschlagen"
   },
   "about": {
     "title": "Über",

@@ -88,7 +88,11 @@
       "importEmpty": "Aucun pont trouvé dans ce fichier.",
       "desktopImport": "L'importation de fichiers n'est disponible que dans l'application de bureau.",
       "copiedLine": "Ligne de pont copiée dans le presse-papiers",
-      "noneToExport": "Aucun pont fonctionnel à exporter."
+      "noneToExport": "Aucun pont fonctionnel à exporter.",
+      "importDiff": "{count} bridges importés. La normalisation a modifié {changed} ligne(s), supprimé {duplicates} doublon(s), ignoré {skipped} ligne(s) vide(s)/commentaire(s).",
+      "importDiffDetail": "Ce qui a changé : chiffres convertis sur {digits} ligne(s), marques invisibles/backticks retirés sur {invisible}, ponctuation pleine largeur corrigée sur {punctuation}, préfixe « Bridge » retiré sur {prefix}, espaces corrigés sur {whitespace}.",
+      "importDiffJson": "{count} bridges importés depuis JSON. Les exports JSON contiennent déjà des lignes normalisées, aucun changement par ligne ne peut être affiché.",
+      "pasteDiff": "La normalisation modifiera {changed} ligne(s) sur {total} lors du scan (chiffres {digits}, marques invisibles {invisible}, ponctuation {punctuation}, préfixe « Bridge » {prefix}, espaces {whitespace}) ; {skipped} ligne(s) de commentaire seront ignorées. Votre texte ci-dessus n'est pas modifié."
     },
     "clearLines": "Effacer",
     "bridgePlaceholder": "Collez les lignes de ponts ici, une par ligne. Exemples :\n1.1.1.1:443 0123456789ABCDEF0123456789ABCDEF01234567\nobfs4 192.95.36.142:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=qUVQ0srL1JI/vO6V6m/24odNwesD iat-mode=1",
@@ -145,7 +149,24 @@
     "checkNow": "Vérifier maintenant",
     "upToDate": "Vous utilisez la dernière version.",
     "updateAvailable": "La version {version} est disponible.",
-    "checkFailed": "Impossible de vérifier les mises à jour. Réessayez plus tard."
+    "checkFailed": "Impossible de vérifier les mises à jour. Réessayez plus tard.",
+    "privacy": "Confidentialité et données",
+    "discreet": "Mode discret",
+    "discreetNote": "Floute les lignes de bridge et les adresses à l'écran jusqu'au survol ou au focus. Ne masque pas le trafic réseau.",
+    "dataBudget": "Budget de données mensuel pour les revérifications en arrière-plan (Mo, 0 = désactivé)",
+    "dataBudgetNote": "Plafonne le trafic estimé des revérifications en arrière-plan (environ 16 Ko par bridge). Les scans et vérifications manuels ne sont ni comptés ni bloqués.",
+    "dataBudgetUsage": "Utilisation estimée en arrière-plan ce mois-ci : {used} Mo sur {budget} Mo.",
+    "backgroundRecheck": "Revérification en arrière-plan (optionnel)",
+    "backgroundRecheckNote": "Pendant que l'app est ouverte, reteste périodiquement vos meilleurs bridges de la bibliothèque, un par un. Aucun planificateur système : rien ne tourne après la fermeture. Désactivé par défaut.",
+    "recheckInterval": "Revérifier toutes les (minutes, 15–1440)",
+    "recheckMaxBridges": "Bridges par revérification (1–12)",
+    "recheckLast": "Dernière revérification en arrière-plan : {time} — {status}",
+    "recheckNever": "Aucune revérification en arrière-plan pour l'instant.",
+    "recheckStatusOk": "terminée",
+    "recheckStatusSkippedBudget": "ignorée (budget de données atteint)",
+    "recheckStatusSkippedRunning": "ignorée (un scan était en cours)",
+    "recheckStatusEmpty": "ignorée (bibliothèque vide)",
+    "recheckStatusError": "échouée"
   },
   "about": {
     "title": "À propos",

@@ -88,7 +88,11 @@
       "importEmpty": "该文件中未找到网桥。",
       "desktopImport": "导入文件功能仅在桌面应用中可用。",
       "copiedLine": "已将网桥行复制到剪贴板",
-      "noneToExport": "没有可导出的可用网桥。"
+      "noneToExport": "没有可导出的可用网桥。",
+      "importDiff": "已导入 {count} 个网桥。规范化修改了 {changed} 行，删除了 {duplicates} 行重复，跳过了 {skipped} 行空白/注释。",
+      "importDiffDetail": "变更内容：{digits} 行转换了数字，{invisible} 行移除了不可见标记/反引号，{punctuation} 行修正了全角标点，{prefix} 行移除了“Bridge ”前缀，{whitespace} 行修正了空白。",
+      "importDiffJson": "已从 JSON 导入 {count} 个网桥。JSON 导出已包含规范化的行，因此无法显示逐行变更。",
+      "pasteDiff": "扫描时规范化将修改 {total} 行中的 {changed} 行（数字 {digits}、不可见标记 {invisible}、标点 {punctuation}、“Bridge ”前缀 {prefix}、空白 {whitespace}）；将跳过 {skipped} 行注释。您上方的文本不会被修改。"
     },
     "clearLines": "清除",
     "bridgePlaceholder": "在此粘贴网桥行，每行一个。例如：\n1.1.1.1:443 0123456789ABCDEF0123456789ABCDEF01234567\nobfs4 192.95.36.142:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=qUVQ0srL1JI/vO6V6m/24odNwesD iat-mode=1",
@@ -145,7 +149,24 @@
     "checkNow": "立即检查",
     "upToDate": "您已使用最新版本。",
     "updateAvailable": "版本 {version} 已可用。",
-    "checkFailed": "无法检查更新。请稍后再试。"
+    "checkFailed": "无法检查更新。请稍后再试。",
+    "privacy": "隐私与数据",
+    "discreet": "低调模式",
+    "discreetNote": "将屏幕上的网桥行和地址模糊显示，悬停或聚焦时才清晰。不会隐藏网络流量。",
+    "dataBudget": "后台复查的每月数据预算（MB，0 = 关闭）",
+    "dataBudgetNote": "限制后台复查的估算流量（每个网桥约 16 KB）。您手动启动的扫描和验证不计数也不受阻。",
+    "dataBudgetUsage": "本月后台估算用量：{used} MB / {budget} MB。",
+    "backgroundRecheck": "后台复查（可选）",
+    "backgroundRecheckNote": "应用打开期间，定期逐个复查您收藏库中最好的网桥。没有系统调度器：关闭应用后不会运行。默认关闭。",
+    "recheckInterval": "复查间隔（分钟，15–1440）",
+    "recheckMaxBridges": "每次复查的网桥数（1–12）",
+    "recheckLast": "上次后台复查：{time} — {status}",
+    "recheckNever": "尚未运行过后台复查。",
+    "recheckStatusOk": "已完成",
+    "recheckStatusSkippedBudget": "已跳过（达到数据预算）",
+    "recheckStatusSkippedRunning": "已跳过（有扫描正在运行）",
+    "recheckStatusEmpty": "已跳过（收藏库为空）",
+    "recheckStatusError": "失败"
   },
   "about": {
     "title": "关于",

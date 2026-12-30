@@ -228,11 +228,107 @@ pub async fn save_text_file(_name: String, _contents: String) -> Result<Option<S
     Err("Saving to a file isn't supported on this platform yet.".to_string())
 }
 
+/// What import normalisation changed (D15): the UI shows this summary so a
+/// pasted/file list is never silently rewritten — Persian digits, invisible
+/// bidi/zero-width marks, Telegram backticks, fullwidth punctuation, torrc
+/// `Bridge ` prefixes, duplicates and skipped blank/comment lines are all
+/// counted against the original text.
+#[derive(Debug, Default, Serialize)]
+pub struct ImportReport {
+    pub lines: Vec<String>,
+    /// Non-blank input lines considered (plain/torrc only; = lines for JSON).
+    pub total: usize,
+    /// Imported lines whose text differs from the original line.
+    pub changed: usize,
+    pub duplicates_removed: usize,
+    /// Blank/comment/unparseable-as-bridge lines dropped.
+    pub skipped: usize,
+    pub digits_converted: usize,
+    pub invisible_removed: usize,
+    pub punctuation_fixed: usize,
+    pub bridge_prefix_removed: usize,
+    pub whitespace_fixed: usize,
+    /// JSON exports carry already-normalised raws; per-line diffs are not
+    /// reconstructable, so the counts above stay zero and the UI says so.
+    pub json: bool,
+}
+
+/// Build the D15 report for imported file content (pure; unit-tested).
+pub fn import_report(content: &str) -> ImportReport {
+    let bridges = bridgehop_core::io::import(content);
+    let lines: Vec<String> = bridges.iter().map(|b| b.raw.clone()).collect();
+    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return ImportReport {
+            total: lines.len(),
+            lines,
+            json: true,
+            ..Default::default()
+        };
+    }
+    let mut report = ImportReport {
+        lines,
+        ..Default::default()
+    };
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut seen = std::collections::HashSet::new();
+    let mut parsed = 0usize;
+    for raw_line in normalized.lines() {
+        let Some(bridge) = bridgehop_core::parse_bridge_line(raw_line) else {
+            report.skipped += 1;
+            continue;
+        };
+        report.total += 1;
+        parsed += 1;
+        if !seen.insert(bridge.id.clone()) {
+            continue; // duplicate: counted below, not double-counted as changed
+        }
+        if bridge.raw != raw_line {
+            report.changed += 1;
+        }
+        let has = |pred: &dyn Fn(char) -> bool| raw_line.chars().any(pred);
+        if has(&|c| {
+            ('\u{06f0}'..='\u{06f9}').contains(&c) || ('\u{0660}'..='\u{0669}').contains(&c)
+        }) {
+            report.digits_converted += 1;
+        }
+        if has(&|c| {
+            c == '`'
+                || c == '\u{feff}'
+                || ('\u{200b}'..='\u{200f}').contains(&c)
+                || ('\u{202a}'..='\u{202e}').contains(&c)
+                || ('\u{2066}'..='\u{2069}').contains(&c)
+                || c == '\u{00ad}'
+        }) {
+            report.invisible_removed += 1;
+        }
+        if has(&|c| c == '\u{ff1a}' || c == '\u{ff1d}') {
+            report.punctuation_fixed += 1;
+        }
+        if raw_line
+            .trim_start()
+            .get(..7)
+            .is_some_and(|h| h.eq_ignore_ascii_case("Bridge "))
+        {
+            report.bridge_prefix_removed += 1;
+        }
+        if raw_line.trim() != raw_line
+            || has(&|c| c == '\t' || c == '\u{00a0}')
+            || raw_line.contains("  ")
+        {
+            report.whitespace_fixed += 1;
+        }
+    }
+    report.duplicates_removed = parsed.saturating_sub(report.lines.len());
+    report
+}
+
 /// Open a file picker, read the chosen file, and parse bridge lines from it (plain, torrc, or
-/// JSON exported by BridgeHop). Returns the parsed lines, or `None` if the user cancelled.
+/// JSON exported by BridgeHop). Returns the parsed lines plus the D15
+/// normalisation-diff summary, or `None` if the user cancelled.
 #[cfg(desktop)]
 #[tauri::command]
-pub async fn import_bridges_file() -> Result<Option<Vec<String>>, String> {
+pub async fn import_bridges_file() -> Result<Option<ImportReport>, String> {
     let chosen = tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
             .add_filter("Bridge lists", &["txt", "json", "torrc"])
@@ -245,11 +341,7 @@ pub async fn import_bridges_file() -> Result<Option<Vec<String>>, String> {
     match chosen {
         Some(path) => {
             let content = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
-            let lines = bridgehop_core::io::import(&content)
-                .into_iter()
-                .map(|b| b.raw)
-                .collect();
-            Ok(Some(lines))
+            Ok(Some(import_report(&content)))
         }
         None => Ok(None),
     }
@@ -258,7 +350,7 @@ pub async fn import_bridges_file() -> Result<Option<Vec<String>>, String> {
 /// Mobile has no native file picker; the UI hides import there. Return a clear error if invoked.
 #[cfg(not(desktop))]
 #[tauri::command]
-pub async fn import_bridges_file() -> Result<Option<Vec<String>>, String> {
+pub async fn import_bridges_file() -> Result<Option<ImportReport>, String> {
     Err("Importing from a file isn't supported on this platform yet.".to_string())
 }
 
@@ -505,4 +597,38 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod import_report_tests {
+    use super::import_report;
+
+    #[test]
+    fn counts_what_normalisation_changed() {
+        // Persian digits + fullwidth colon, torrc prefix, a duplicate, a
+        // comment and a blank line: every change must be accounted for (D15).
+        let content = "# comment\n\
+            Bridge obfs4 1.2.3.4\u{ff1a}443 A7E7616C91B2FD83005B986A816EE9365F1360F4 cert=abc iat-mode=0\n\
+            obfs4 \u{06f1}.\u{06f2}.\u{06f3}.\u{06f4}:\u{06f4}\u{06f4}\u{06f3} A7E7616C91B2FD83005B986A816EE9365F1360F4 cert=abc iat-mode=0\n\
+            obfs4 1.2.3.4:443 A7E7616C91B2FD83005B986A816EE9365F1360F4 cert=abc iat-mode=0\n\n";
+        let r = import_report(content);
+        assert_eq!(r.lines.len(), 1, "duplicates collapse to one bridge");
+        assert_eq!(r.total, 3);
+        assert_eq!(r.duplicates_removed, 2);
+        assert_eq!(r.skipped, 2, "comment + blank");
+        assert_eq!(r.bridge_prefix_removed, 1);
+        assert_eq!(r.punctuation_fixed, 1);
+        assert!(r.changed >= 1);
+        assert!(!r.json);
+    }
+
+    #[test]
+    fn clean_import_reports_no_changes_and_json_is_labelled() {
+        let clean =
+            "obfs4 1.2.3.4:443 A7E7616C91B2FD83005B986A816EE9365F1360F4 cert=abc iat-mode=0\n";
+        let r = import_report(clean);
+        assert_eq!((r.changed, r.duplicates_removed, r.skipped), (0, 0, 0));
+        let r = import_report("{\"bridges\": []}");
+        assert!(r.json);
+    }
 }

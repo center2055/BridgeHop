@@ -4,7 +4,7 @@
 //! `<data-dir>/bridgehop.db`. Reliability is computed on the fly with a `GROUP BY` query rather
 //! than maintained as a table.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -89,6 +89,106 @@ CREATE TABLE IF NOT EXISTS verify_record (
 );
 CREATE INDEX IF NOT EXISTS ix_verify_bridge ON verify_record(bridge_id, network_label, ts_unix);
 "#;
+
+/// Current schema version. Bump only by appending a [`Migration`] below;
+/// never edit a shipped migration (D11).
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+
+/// One additive, transactional schema step (D11). `apply` runs inside the
+/// single migration transaction: if any step fails, every step — including
+/// the `user_version` bump — rolls back and the database is left exactly at
+/// its previous version with user data intact. Migrations must only add
+/// tables/columns/indexes; dropping or rewriting user data is forbidden.
+struct Migration {
+    to_version: i64,
+    name: &'static str,
+    apply: fn(&Transaction<'_>) -> Result<()>,
+}
+
+fn add_column_if_missing(
+    tx: &Transaction<'_>,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> Result<()> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    if !cols.iter().any(|c| c == column) {
+        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+    }
+    Ok(())
+}
+
+/// Ordered migration steps. The base [`SCHEMA`] (CREATE IF NOT EXISTS) runs
+/// first inside the same transaction, so a fresh database and a v1 database
+/// converge through the identical path.
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        to_version: 2,
+        name: "cancelled/unsupported run tallies",
+        apply: |tx| {
+            for column in ["cancelled", "unsupported"] {
+                add_column_if_missing(tx, "scan_run", column, "INTEGER NOT NULL DEFAULT 0")?;
+            }
+            Ok(())
+        },
+    },
+    Migration {
+        to_version: 3,
+        name: "per-network labels (verify_record table comes from SCHEMA)",
+        apply: |tx| {
+            for table in ["scan_run", "scan_result"] {
+                add_column_if_missing(tx, table, "network_label", "TEXT NOT NULL DEFAULT ''")?;
+            }
+            Ok(())
+        },
+    },
+];
+
+fn user_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+/// Apply every migration newer than the database's `user_version`, up to
+/// `target`, in ONE transaction (D11). On any error the transaction is
+/// dropped uncommitted, so SQLite rolls the whole upgrade back — schema,
+/// data and version marker alike. A database newer than `target` is
+/// refused rather than silently downgraded/mangled.
+fn migrate(conn: &mut Connection, target: i64, migrations: &[Migration]) -> Result<()> {
+    let version = user_version(conn)?;
+    if version > target {
+        return Err(crate::error::Error::Other(format!(
+            "database schema v{version} is newer than this build supports (v{target}); refusing to open it"
+        )));
+    }
+    if version == target {
+        // Still ensure base tables exist (e.g. a version-stamped but
+        // partially-created file); CREATE IF NOT EXISTS is a no-op otherwise.
+        conn.execute_batch(SCHEMA)?;
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(SCHEMA)?;
+    for migration in migrations
+        .iter()
+        .filter(|m| m.to_version > version && m.to_version <= target)
+    {
+        (migration.apply)(&tx).map_err(|e| {
+            crate::error::Error::Other(format!(
+                "migration to v{} ({}) failed and was rolled back: {e}",
+                migration.to_version, migration.name
+            ))
+        })?;
+    }
+    // user_version is transactional in SQLite: it commits or rolls back
+    // together with the schema changes above.
+    tx.execute_batch(&format!("PRAGMA user_version = {target};"))?;
+    tx.commit()?;
+    Ok(())
+}
 
 /// Quarantine history query, prepared once by batch callers (§14).
 const QUARANTINE_SQL: &str = "SELECT verdict, ts_unix FROM verify_record \
@@ -188,22 +288,25 @@ impl Store {
     /// Open (and migrate) the database at a specific path.
     pub fn open_at(path: impl AsRef<std::path::Path>) -> Result<Store> {
         let path = path.as_ref().to_path_buf();
-        // D11: back up a pre-v3 database file before migrating it.
+        // D11: back up an older-schema database file before migrating it.
+        // Generalised for every future version bump, not just pre-v3.
         if path.is_file() {
-            if let Ok(existing) = Connection::open(&path) {
-                let version: i64 = existing
-                    .query_row("PRAGMA user_version", [], |r| r.get(0))
-                    .unwrap_or(0);
-                drop(existing);
-                if version < 3 {
-                    let backup = path.with_extension(format!("db.bak-v{version}"));
-                    if !backup.exists() {
-                        // Visible error (D11): a failed backup must not be
-                        // swallowed — migrating without one risks user data,
-                        // and on Windows a sharing violation would otherwise
-                        // surface only as a missing backup file.
-                        std::fs::copy(&path, &backup)?;
-                    }
+            let existing = Connection::open(&path)?;
+            // Fold any WAL content into the main file first, or the copy
+            // below could miss the most recent committed rows.
+            existing.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            let version = user_version(&existing)?;
+            drop(existing);
+            if version < CURRENT_SCHEMA_VERSION {
+                let backup = path.with_extension(format!("db.bak-v{version}"));
+                if !backup.exists() {
+                    // Visible error (D11): a failed backup must not be
+                    // swallowed — migrating without one risks user data,
+                    // and on Windows a sharing violation would otherwise
+                    // surface only as a missing backup file. An existing
+                    // backup is never overwritten: it is the oldest,
+                    // pre-migration copy.
+                    std::fs::copy(&path, &backup)?;
                 }
             }
         }
@@ -219,43 +322,16 @@ impl Store {
 
     /// Apply pragmas, schema and additive migrations (D11). Migrations only
     /// ever add columns/tables — user data is never dropped.
-    fn init(conn: Connection, path: Option<std::path::PathBuf>) -> Result<Store> {
+    fn init(mut conn: Connection, path: Option<std::path::PathBuf>) -> Result<Store> {
+        // Pragmas that cannot run inside a transaction go first; the schema
+        // + migrations + version bump then commit or roll back as one (D11).
         conn.execute_batch(
             "PRAGMA foreign_keys = ON; \
              PRAGMA journal_mode = WAL; \
              PRAGMA busy_timeout = 5000; \
              PRAGMA synchronous = NORMAL;",
         )?;
-        conn.execute_batch(SCHEMA)?;
-        // v1 -> v2: cancelled/unsupported run tallies.
-        let mut stmt = conn.prepare("PRAGMA table_info(scan_run)")?;
-        let columns: Vec<String> = stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        for column in ["cancelled", "unsupported"] {
-            if !columns.iter().any(|c| c == column) {
-                conn.execute_batch(&format!(
-                    "ALTER TABLE scan_run ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
-                ))?;
-            }
-        }
-        // v2 -> v3: per-network labels on scan runs/results (verify_record
-        // table itself is created by SCHEMA above). Additive only.
-        for (table, column, decl) in [
-            ("scan_run", "network_label", "TEXT NOT NULL DEFAULT ''"),
-            ("scan_result", "network_label", "TEXT NOT NULL DEFAULT ''"),
-        ] {
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-            let cols: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(stmt);
-            if !cols.iter().any(|c| c == column) {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
-            }
-        }
-        conn.execute_batch("PRAGMA user_version = 3;")?;
+        migrate(&mut conn, CURRENT_SCHEMA_VERSION, MIGRATIONS)?;
         Ok(Store { conn, path })
     }
 
@@ -1016,6 +1092,82 @@ mod tests {
         store.panic_wipe().unwrap();
         assert!(store.verified_lines("").unwrap().is_empty());
         assert!(store.previous_verified(&bridge.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_schema_version_and_data() {
+        // D11: a migration that fails mid-way must leave the database
+        // exactly as it was — earlier steps in the same upgrade, the
+        // version marker, and every user row.
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bridge (id TEXT PRIMARY KEY, raw TEXT NOT NULL); \
+             INSERT INTO bridge VALUES ('x', 'obfs4 1.2.3.4:443 cert=abc'); \
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        const STEPS: &[Migration] = &[
+            Migration {
+                to_version: 4,
+                name: "adds a column",
+                apply: |tx| add_column_if_missing(tx, "bridge", "label2", "TEXT"),
+            },
+            Migration {
+                to_version: 5,
+                name: "deliberately broken",
+                apply: |tx| {
+                    tx.execute_batch("ALTER TABLE bridge ADD COLUMN boom NOPE_TYPE;")?;
+                    tx.execute_batch("INSERT INTO missing_table VALUES (1);")?;
+                    Ok(())
+                },
+            },
+        ];
+        let err = migrate(&mut conn, 5, STEPS).unwrap_err();
+        assert!(err.to_string().contains("rolled back"), "{err}");
+        assert_eq!(
+            user_version(&conn).unwrap(),
+            3,
+            "version marker rolled back"
+        );
+        let mut stmt = conn.prepare("PRAGMA table_info(bridge)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(stmt);
+        assert!(
+            !cols.iter().any(|c| c == "label2"),
+            "v4 step rolled back too: {cols:?}"
+        );
+        let raw: String = conn
+            .query_row("SELECT raw FROM bridge WHERE id = 'x'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, "obfs4 1.2.3.4:443 cert=abc", "user data preserved");
+        // Retrying with only the good step succeeds and preserves data.
+        migrate(&mut conn, 4, &STEPS[..1]).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 4);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bridge", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn newer_schema_is_refused_not_mangled() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bridge (id TEXT PRIMARY KEY); \
+             INSERT INTO bridge VALUES ('x'); \
+             PRAGMA user_version = 99;",
+        )
+        .unwrap();
+        assert!(migrate(&mut conn, CURRENT_SCHEMA_VERSION, MIGRATIONS).is_err());
+        assert_eq!(user_version(&conn).unwrap(), 99);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bridge", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

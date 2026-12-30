@@ -18,7 +18,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
-use super::tcp::{probe_tcp, remaining};
+use super::tcp::{probe_tcp, remaining, TargetPolicy};
 
 /// Shared client TLS config trusting the webpki root set, built with the ring crypto provider.
 // Deliberate: ring provider (no aws-lc-rs C build, smaller binary). Upstream
@@ -40,16 +40,20 @@ static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
 /// Server Name Indication (D5 — for domain fronting the SNI is the front,
 /// while the HTTP Host inside would be the url= host; the cheap probe never
 /// sends that HTTP request). All stages share the absolute `deadline`
-/// (D24); DNS answers are tried staggered (D23). On a successful TCP
-/// connect returns `(tcp_ms, tls_ok, winner)`; otherwise a short error.
+/// (D24); DNS answers are tried staggered (D23) and filtered by the T1
+/// target `policy` after resolution, so a front name resolving to a
+/// private/loopback address is never dialed for a real scan. On a
+/// successful TCP connect returns `(tcp_ms, tls_ok, winner)`; otherwise a
+/// short error.
 pub(crate) async fn probe_front(
     host: &str,
     port: u16,
     sni: &str,
     deadline: Instant,
     cancel: &CancellationToken,
+    policy: TargetPolicy,
 ) -> Result<(u32, bool, std::net::SocketAddr), String> {
-    let probe = probe_tcp(host, port, deadline, cancel).await?;
+    let probe = probe_tcp(host, port, deadline, cancel, policy).await?;
     let tls_ok = try_tls_handshake(probe.stream, sni, remaining(deadline), cancel).await;
     Ok((probe.ms, tls_ok, probe.winner))
 }

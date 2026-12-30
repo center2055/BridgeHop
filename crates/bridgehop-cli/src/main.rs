@@ -446,6 +446,14 @@ struct SourcesArgs {
     /// Shared deadline for all parallel routes, seconds.
     #[arg(long, default_value_t = 25)]
     deadline_secs: u64,
+    /// Refresh built-in bridges from the official Moat
+    /// circumvention/builtin document instead of fetching a list.
+    /// Requires --consent (contacts bridges.torproject.org).
+    #[arg(long)]
+    refresh_builtins: bool,
+    /// Consent to contact bridges.torproject.org (reveals your IP).
+    #[arg(long)]
+    consent: bool,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -686,6 +694,27 @@ async fn run_diagnose(args: DiagnoseArgs) -> io::Result<bool> {
 }
 
 async fn run_sources(args: SourcesArgs) -> io::Result<bool> {
+    if args.refresh_builtins {
+        let result = sources::builtin::refresh_builtins(args.consent).await;
+        match args.format {
+            SourcesFormat::Lines => {
+                for (transport, lines) in &result.groups {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    eprintln!("{transport}: {} built-in bridge(s)", lines.len());
+                }
+            }
+            SourcesFormat::Json => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).expect("result serialize")
+                );
+            }
+        }
+        eprintln!("{}", result.label);
+        return Ok(result.refreshed || result.from_cache);
+    }
     if args.list {
         println!("Transports: {}", sources::SOURCE_TRANSPORTS.join(", "));
         println!("Categories: tested, fresh72h, full-archive");

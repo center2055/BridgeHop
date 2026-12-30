@@ -1,10 +1,6 @@
 //! Bridge sources: the OnionHop community collector (with mirror fallback) plus built-in
 //! defaults for fronted transports the collector does not host.
 //!
-//! Ported from OnionHop's `BridgeSourceService`: GitHub raw is tried first, then GitHub Pages;
-//! the first mirror that returns a non-empty list wins. `all` aggregates every collector
-//! transport plus the built-in pools.
-//!
 //! §9.2 parallel routes: [`fetch_parallel`] races every route — direct, system
 //! proxy, an optional user proxy, the CDN mirrors, and a labelled
 //! verified-bridge stub (Unsupported until fetching through a VERIFIED
@@ -13,11 +9,32 @@
 //! success/empty/stale/failure status for every attempt. One dead source
 //! never fails the run; an all-empty/all-failed run is a labelled failure,
 //! and cached lines are only ever served labelled with their age (D16).
+//!
+//! D2 (per-transport success): every fetch is tracked per transport group
+//! ([`TransportFetchStatus`]). Cache updates apply only to transports that
+//! succeeded; a failed transport keeps its cached group, served labelled
+//! stale with its own age, instead of being overwritten by another
+//! transport's success or silently dropped. See [`cache`].
+//!
+//! D10 (freshest valid): mirrors are validated (size cap, only parseable
+//! bridge lines, captive-portal pages are EMPTY), redirects are limited
+//! and https→http downgrades refused, and mirror selection prefers the
+//! freshest valid response by `Last-Modified` over the merely fastest — a
+//! fast stale CDN no longer wins. The legacy single-selection fetch waits
+//! a bounded grace window ([`MIRROR_FRESHNESS_GRACE`]) after the first
+//! valid mirror so a fresher one can arrive, without letting a hanging
+//! mirror stall the fetch; the parallel fetch already awaits every route
+//! under its deadline and excludes known-stale mirrors from the merge.
+//!
+//! D21 (concurrent groups, refreshed built-ins): transport groups fetch
+//! concurrently under one deadline, and built-in pools use the refreshed
+//! groups from [`builtin::refresh_builtins`] when a consented refresh has
+//! stored them, falling back to the shipped static lines labelled as such.
 
 pub mod builtin;
 pub mod cache;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +42,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 
 /// Collector mirror base URLs (must end with `/`). All are raced in parallel (see
-/// `fetch_collector`), so order doesn't imply priority — the fastest reachable one wins. The
+/// `fetch_collector`), so order doesn't imply priority — the freshest valid
+/// response wins (D10), with mirror order only as a tie-break. The
 /// GitHub origins plus the jsDelivr and Statically CDNs serve identical files over different
 /// infrastructure, so at least one is usually reachable through regional blocks/throttling.
 pub const MIRROR_BASES: &[&str] = &[
@@ -49,6 +67,20 @@ pub const SOURCE_TRANSPORTS: &[&str] = &[
     "conjure",
     "dnstt",
 ];
+
+/// Maximum redirects a source fetch follows (D10). The reqwest default is
+/// 10; source documents need at most a CDN hop or two.
+pub const MAX_REDIRECTS: usize = 5;
+
+/// How long the legacy mirror race waits, after the first valid response,
+/// for a fresher mirror to arrive before selecting (D10). Bounds the cost
+/// of freshest-valid selection when a mirror hangs: the fetch is delayed
+/// by at most this much beyond the first valid response.
+pub const MIRROR_FRESHNESS_GRACE: Duration = Duration::from_secs(2);
+
+/// Body-size cap for a collector list (D10): the full archive is ~125 KiB;
+/// anything near this is not a bridge list.
+pub const MAX_SOURCE_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Curation category of a collector list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,51 +123,101 @@ impl Default for Selection {
     }
 }
 
+/// Per-transport fetch status (D2): whether this transport group succeeded
+/// live, was served from cache (and how stale that cache is), or failed —
+/// independently of every other transport in the same run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransportFetchStatus {
+    pub transport: String,
+    pub outcome: SourceOutcome,
+    /// Valid bridge lines this transport contributed.
+    pub lines: usize,
+    /// True when served from the on-disk cache rather than fetched live.
+    #[serde(default)]
+    pub from_cache: bool,
+    /// True when the contributing lines are past the freshness TTL (D16).
+    #[serde(default)]
+    pub stale: bool,
+    /// Age of cached lines in seconds, when served from cache.
+    #[serde(default)]
+    pub cache_age_secs: Option<u64>,
+    /// When this transport's lines were fetched (Unix seconds), if known.
+    #[serde(default)]
+    pub fetched_unix: Option<u64>,
+    pub detail: String,
+}
+
 /// The outcome of a fetch: the bridge lines, a human-readable source label, and whether the
 /// lines came from a stale cache (network unavailable).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchResult {
     pub lines: Vec<String>,
     pub source: String,
-    /// True when served from cache past its freshness TTL (D16).
+    /// True when any contributing transport was served past its freshness
+    /// TTL (D16); see `transports` for which.
     #[serde(default)]
     pub stale: bool,
-    /// True when these lines came from the on-disk cache, fresh or stale.
+    /// True when any contributing transport came from the on-disk cache.
     #[serde(default)]
     pub from_cache: bool,
-    /// When the lines were fetched (Unix seconds), if known.
+    /// When the lines were fetched (Unix seconds): the oldest contributing
+    /// transport fetch, if known.
     #[serde(default)]
     pub fetched_unix: Option<u64>,
-    /// Age of cached lines in seconds when served from cache (D16: always
-    /// shown, never silently presented as current).
+    /// Age of the oldest cached lines in seconds when any transport was
+    /// served from cache (D16: always shown, never silently current).
     #[serde(default)]
     pub cache_age_secs: Option<u64>,
-    /// Per-source statuses (§9.2). Populated by the parallel-route fetch;
-    /// empty on the legacy first-mirror-wins path, where only the winning
-    /// source (in `source`) is known — never fabricated for losers.
+    /// Per-source statuses (§9.2), each tagged with its transport (D2).
     #[serde(default)]
     pub statuses: Vec<SourceStatus>,
+    /// Per-transport statuses (D2).
+    #[serde(default)]
+    pub transports: Vec<TransportFetchStatus>,
 }
 
-impl FetchResult {
-    fn fresh(lines: Vec<String>, source: String) -> Self {
-        Self {
-            lines,
-            source,
-            stale: false,
-            from_cache: false,
-            fetched_unix: Some(cache::now_unix()),
-            cache_age_secs: None,
-            statuses: Vec::new(),
-        }
+/// Redirect decision (D10): at most [`MAX_REDIRECTS`] hops, http(s) only,
+/// and never an https→http downgrade (a censored network must not be able
+/// to bounce a source fetch onto plaintext). `previous` is the chain so
+/// far, whose first entry is the initial URL.
+fn redirect_decision(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+) -> std::result::Result<(), String> {
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(format!(
+            "redirect to non-http(s) scheme refused: {}",
+            next.scheme()
+        ));
     }
+    if previous.iter().any(|url| url.scheme() == "https") && next.scheme() == "http" {
+        return Err("https to http redirect downgrade refused".to_string());
+    }
+    // `previous` includes the initial URL, so following `next` would be
+    // redirect number `previous.len()`; refuse beyond the cap. This
+    // matches reqwest's own `Policy::limited` counting.
+    if previous.len() > MAX_REDIRECTS {
+        return Err(format!("too many redirects (limit {MAX_REDIRECTS})"));
+    }
+    Ok(())
 }
 
-/// Build a shared HTTP client (rustls, sensible timeout, BridgeHop user agent).
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match redirect_decision(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+/// Build a shared HTTP client (rustls, sensible timeout, BridgeHop user
+/// agent, D10 redirect policy: limited hops, no https downgrade).
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!("BridgeHop/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(25))
+        .redirect(redirect_policy())
         .build()
         .expect("failed to build HTTP client")
 }
@@ -148,83 +230,489 @@ pub fn build_file_name(transport: &str, category: Category, ipv6: bool) -> Strin
     format!("{transport}{ipv6}{}.txt", category.suffix())
 }
 
-/// Fetch bridges for the given selection, trying built-ins and collector mirrors as appropriate.
-pub async fn fetch(selection: &Selection, client: &reqwest::Client) -> Result<FetchResult> {
-    let transport = selection.transport.trim().to_ascii_lowercase();
-
-    if transport == "all" {
-        return fetch_all(selection.category, selection.ipv6, client).await;
-    }
-
-    // Transports the collector does not host use built-in defaults.
-    if !COLLECTOR_TRANSPORTS.contains(&transport.as_str()) {
-        if let Some(lines) = builtin::built_in(&transport) {
-            return Ok(FetchResult::fresh(
-                lines.iter().map(|s| s.to_string()).collect(),
-                format!("built-in:{transport}"),
-            ));
-        }
-    }
-
-    fetch_collector(&transport, selection.category, selection.ipv6, client).await
+/// One transport group's fetch outcome, before cache merging (D2).
+struct TransportOutcome {
+    transport: String,
+    source: String,
+    lines: Vec<String>,
+    statuses: Vec<SourceStatus>,
+    /// Fetched live this run (or a built-in pool is available). Only live
+    /// collector successes update the cache; only non-live groups fall
+    /// back to it.
+    live_success: bool,
+    builtin: bool,
+    from_cache: bool,
+    stale: bool,
+    cache_age_secs: Option<u64>,
+    fetched_unix: Option<u64>,
+    detail: String,
 }
 
-/// Race every mirror in parallel; the first to return a non-empty list wins. Racing (rather than
-/// trying mirrors one after another) is what makes fetching work on censored networks: which
-/// mirrors are reachable varies, and a blocked or slow mirror would otherwise hang the whole fetch
-/// until it timed out before the reachable one was even tried.
-async fn fetch_collector(
+impl TransportOutcome {
+    fn transport_status(&self) -> TransportFetchStatus {
+        let outcome = if self.live_success && !self.stale {
+            SourceOutcome::Success
+        } else if self.from_cache || self.stale {
+            if self.stale {
+                SourceOutcome::Stale
+            } else {
+                SourceOutcome::Success
+            }
+        } else if self
+            .statuses
+            .iter()
+            .any(|s| s.outcome == SourceOutcome::Empty)
+            && !self
+                .statuses
+                .iter()
+                .any(|s| matches!(s.outcome, SourceOutcome::Failed | SourceOutcome::TimedOut))
+        {
+            SourceOutcome::Empty
+        } else {
+            SourceOutcome::Failed
+        };
+        TransportFetchStatus {
+            transport: self.transport.clone(),
+            outcome,
+            lines: self.lines.len(),
+            from_cache: self.from_cache,
+            stale: self.stale,
+            cache_age_secs: self.cache_age_secs,
+            fetched_unix: self.fetched_unix,
+            detail: self.detail.clone(),
+        }
+    }
+}
+
+fn builtin_outcome(transport: &str) -> Option<TransportOutcome> {
+    let effective = builtin::effective_builtin(transport)?;
+    let detail = if effective.from_cache {
+        format!(
+            "refreshed built-ins from cache, {}s old{}",
+            effective.cache_age_secs.unwrap_or(0),
+            if effective.stale {
+                " (stale, past freshness TTL)"
+            } else {
+                ""
+            }
+        )
+    } else {
+        "built-in defaults shipped with the app (not refreshed)".to_string()
+    };
+    let status = SourceStatus {
+        source: effective.source.clone(),
+        route: RouteKind::BuiltIn,
+        outcome: if effective.stale {
+            SourceOutcome::Stale
+        } else {
+            SourceOutcome::Success
+        },
+        lines: effective.lines.len(),
+        detail: detail.clone(),
+        elapsed_ms: 0,
+        cache_age_secs: effective.cache_age_secs,
+        transport: transport.to_string(),
+        last_modified_unix: None,
+    };
+    Some(TransportOutcome {
+        transport: transport.to_string(),
+        source: effective.source,
+        lines: effective.lines,
+        statuses: vec![status],
+        live_success: true,
+        builtin: true,
+        from_cache: effective.from_cache,
+        stale: effective.stale,
+        cache_age_secs: effective.cache_age_secs,
+        fetched_unix: effective.fetched_unix,
+        detail,
+    })
+}
+
+/// Fetch every transport group in the selection concurrently (D21), one
+/// outcome per group (D2). Never fails as a whole: a dead group is a
+/// failed outcome, and the caller decides what an empty aggregate means.
+async fn fetch_outcomes(selection: &Selection, client: &reqwest::Client) -> Vec<TransportOutcome> {
+    let transport = selection.transport.trim().to_ascii_lowercase();
+    if transport != "all" {
+        if let Some(outcome) = builtin_outcome(&transport) {
+            return vec![outcome];
+        }
+        return vec![
+            fetch_collector_outcome(
+                &transport,
+                selection.category,
+                selection.ipv6,
+                MIRROR_BASES,
+                client,
+                MIRROR_FRESHNESS_GRACE,
+                Duration::from_secs(25),
+            )
+            .await,
+        ];
+    }
+    // `all`: collector transports and built-in groups concurrently under
+    // the same race; one dead group never fails the aggregate.
+    let mut set = tokio::task::JoinSet::new();
+    for (index, transport) in COLLECTOR_TRANSPORTS.iter().enumerate() {
+        let client = client.clone();
+        let transport = *transport;
+        let (category, ipv6) = (selection.category, selection.ipv6);
+        set.spawn(async move {
+            (
+                index,
+                fetch_collector_outcome(
+                    transport,
+                    category,
+                    ipv6,
+                    MIRROR_BASES,
+                    &client,
+                    MIRROR_FRESHNESS_GRACE,
+                    Duration::from_secs(25),
+                )
+                .await,
+            )
+        });
+    }
+    for (offset, (name, _)) in builtin::ALL.iter().enumerate() {
+        let index = COLLECTOR_TRANSPORTS.len() + offset;
+        let name = *name;
+        set.spawn(async move {
+            (
+                index,
+                builtin_outcome(name).expect("shipped built-in pool always resolves"),
+            )
+        });
+    }
+    let mut outcomes: Vec<(usize, TransportOutcome)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            outcomes.push(item);
+        }
+    }
+    outcomes.sort_by_key(|(index, _)| *index);
+    outcomes.into_iter().map(|(_, outcome)| outcome).collect()
+}
+
+fn outcomes_lines(outcomes: &[TransportOutcome]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for outcome in outcomes {
+        lines.extend(outcome.lines.iter().cloned());
+    }
+    dedupe_case_insensitive(lines)
+}
+
+fn build_fetch_result(selection: &Selection, outcomes: Vec<TransportOutcome>) -> FetchResult {
+    let lines = outcomes_lines(&outcomes);
+    let transport = selection.transport.trim().to_ascii_lowercase();
+    let source = if transport == "all" {
+        let succeeded: Vec<&str> = outcomes
+            .iter()
+            .filter(|o| !o.lines.is_empty())
+            .map(|o| o.transport.as_str())
+            .collect();
+        format!("all:{}", succeeded.join("+"))
+    } else {
+        outcomes
+            .first()
+            .map(|o| o.source.clone())
+            .unwrap_or_default()
+    };
+    FetchResult {
+        stale: outcomes.iter().any(|o| o.stale && !o.lines.is_empty()),
+        from_cache: outcomes.iter().any(|o| o.from_cache && !o.lines.is_empty()),
+        fetched_unix: outcomes.iter().filter_map(|o| o.fetched_unix).min(),
+        cache_age_secs: outcomes.iter().filter_map(|o| o.cache_age_secs).max(),
+        statuses: outcomes.iter().flat_map(|o| o.statuses.clone()).collect(),
+        transports: outcomes.iter().map(|o| o.transport_status()).collect(),
+        lines,
+        source,
+    }
+}
+
+/// Fetch bridges for the given selection, trying built-ins and collector mirrors as appropriate.
+pub async fn fetch(selection: &Selection, client: &reqwest::Client) -> Result<FetchResult> {
+    let outcomes = fetch_outcomes(selection, client).await;
+    let result = build_fetch_result(selection, outcomes);
+    if result.lines.is_empty() {
+        return Err(Error::Network(format!(
+            "no source returned bridges for {}",
+            selection.transport.trim().to_ascii_lowercase()
+        )));
+    }
+    Ok(result)
+}
+
+/// A validated mirror response: only parseable bridge lines, plus the
+/// response's `Last-Modified` for freshest-valid selection (D10).
+struct ValidatedLines {
+    lines: Vec<String>,
+    last_modified_unix: Option<u64>,
+}
+
+struct MirrorCandidate {
+    index: usize,
+    source: String,
+    lines: Vec<String>,
+    last_modified_unix: Option<u64>,
+    elapsed_ms: u64,
+}
+
+/// Race every mirror in parallel and select the freshest valid response
+/// (D10), not merely the fastest: after the first valid response, wait up
+/// to `grace` for the remaining mirrors, then rank by `Last-Modified`
+/// (a response with a known timestamp outranks one without — freshness
+/// that cannot be proven does not beat freshness that can), then by line
+/// count, then by mirror order. Mirrors still hanging when the grace
+/// window expires are reported TimedOut with that reason, never silently
+/// dropped from the statuses.
+async fn fetch_collector_outcome(
     transport: &str,
     category: Category,
     ipv6: bool,
+    bases: &[&str],
     client: &reqwest::Client,
-) -> Result<FetchResult> {
+    grace: Duration,
+    per_mirror_timeout: Duration,
+) -> TransportOutcome {
     let file = build_file_name(transport, category, ipv6);
+    let started = Instant::now();
     let mut set = tokio::task::JoinSet::new();
-    for base in MIRROR_BASES {
+    let mut pending: HashMap<usize, String> = HashMap::new();
+    for (index, base) in bases.iter().enumerate() {
         let url = format!("{base}{file}");
+        pending.insert(index, url.clone());
         let client = client.clone();
         set.spawn(async move {
-            let lines = fetch_url_lines(&client, &url, Duration::from_secs(25))
-                .await
-                .ok()?;
-            Some((lines, url))
+            let attempt_started = Instant::now();
+            let result = fetch_url_lines(&client, &url, per_mirror_timeout).await;
+            (index, url, attempt_started.elapsed(), result)
         });
     }
-    // join_next yields in completion order, so this is the fastest reachable mirror with content.
-    while let Some(joined) = set.join_next().await {
-        if let Ok(Some((lines, source))) = joined {
-            set.abort_all();
-            return Ok(FetchResult::fresh(lines, source));
+    let mut candidates: Vec<MirrorCandidate> = Vec::new();
+    let mut statuses: Vec<(usize, SourceStatus)> = Vec::new();
+    let mut first_valid_at: Option<Instant> = None;
+    loop {
+        if set.is_empty() {
+            break;
+        }
+        let joined = match first_valid_at {
+            None => set.join_next().await,
+            Some(at) => {
+                let remaining = grace.saturating_sub(at.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, set.join_next()).await {
+                    Ok(joined) => joined,
+                    Err(_) => break, // grace window expired
+                }
+            }
+        };
+        let Some(joined) = joined else { break };
+        let Ok((index, url, elapsed, result)) = joined else {
+            continue;
+        };
+        pending.remove(&index);
+        match result {
+            Ok(validated) => {
+                if first_valid_at.is_none() {
+                    first_valid_at = Some(Instant::now());
+                }
+                candidates.push(MirrorCandidate {
+                    index,
+                    source: url,
+                    lines: validated.lines,
+                    last_modified_unix: validated.last_modified_unix,
+                    elapsed_ms: elapsed.as_millis() as u64,
+                });
+            }
+            Err((outcome, detail)) => {
+                statuses.push((
+                    index,
+                    SourceStatus {
+                        source: url,
+                        route: RouteKind::Direct,
+                        outcome,
+                        lines: 0,
+                        detail,
+                        elapsed_ms: elapsed.as_millis() as u64,
+                        cache_age_secs: None,
+                        transport: transport.to_string(),
+                        last_modified_unix: None,
+                    },
+                ));
+            }
         }
     }
-    Err(Error::Network(format!(
-        "no collector mirror returned bridges for {transport}"
-    )))
+    if !pending.is_empty() {
+        set.abort_all();
+        for (index, url) in pending {
+            statuses.push((
+                index,
+                SourceStatus {
+                    source: url,
+                    route: RouteKind::Direct,
+                    outcome: SourceOutcome::TimedOut,
+                    lines: 0,
+                    detail: format!(
+                        "exceeded the {grace:?} freshness grace window after the \
+                         first valid mirror; outcome unknown, not awaited"
+                    ),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    cache_age_secs: None,
+                    transport: transport.to_string(),
+                    last_modified_unix: None,
+                },
+            ));
+        }
+    }
+    // Freshest valid wins (D10).
+    let winner = candidates.iter().enumerate().max_by_key(|(_, candidate)| {
+        (
+            candidate.last_modified_unix.is_some(),
+            candidate.last_modified_unix.unwrap_or(0),
+            candidate.lines.len(),
+            std::cmp::Reverse(candidate.index),
+        )
+    });
+    let Some((winner_pos, _)) = winner else {
+        statuses.sort_by_key(|(index, _)| *index);
+        return TransportOutcome {
+            transport: transport.to_string(),
+            source: String::new(),
+            lines: Vec::new(),
+            statuses: statuses.into_iter().map(|(_, s)| s).collect(),
+            live_success: false,
+            builtin: false,
+            from_cache: false,
+            stale: false,
+            cache_age_secs: None,
+            fetched_unix: None,
+            detail: format!("no collector mirror returned bridges for {transport}"),
+        };
+    };
+    let winner = candidates.remove(winner_pos);
+    let winner_detail = match winner.last_modified_unix {
+        Some(modified) => format!(
+            "{} valid bridge lines, freshest valid mirror (Last-Modified unix {modified})",
+            winner.lines.len()
+        ),
+        None => format!(
+            "{} valid bridge lines (no Last-Modified; selected by line count/mirror order)",
+            winner.lines.len()
+        ),
+    };
+    statuses.push((
+        winner.index,
+        SourceStatus {
+            source: winner.source.clone(),
+            route: RouteKind::Direct,
+            outcome: SourceOutcome::Success,
+            lines: winner.lines.len(),
+            detail: winner_detail.clone(),
+            elapsed_ms: winner.elapsed_ms,
+            cache_age_secs: None,
+            transport: transport.to_string(),
+            last_modified_unix: winner.last_modified_unix,
+        },
+    ));
+    for candidate in candidates {
+        statuses.push((
+            candidate.index,
+            SourceStatus {
+                source: candidate.source,
+                route: RouteKind::Direct,
+                outcome: SourceOutcome::Stale,
+                lines: 0,
+                detail: format!(
+                    "valid but superseded by a fresher mirror (this mirror \
+                     Last-Modified {:?}, winner {:?}); lines not used",
+                    candidate.last_modified_unix, winner.last_modified_unix
+                ),
+                elapsed_ms: candidate.elapsed_ms,
+                cache_age_secs: None,
+                transport: transport.to_string(),
+                last_modified_unix: candidate.last_modified_unix,
+            },
+        ));
+    }
+    statuses.sort_by_key(|(index, _)| *index);
+    TransportOutcome {
+        transport: transport.to_string(),
+        source: winner.source,
+        lines: winner.lines,
+        statuses: statuses.into_iter().map(|(_, s)| s).collect(),
+        live_success: true,
+        builtin: false,
+        from_cache: false,
+        stale: false,
+        cache_age_secs: None,
+        fetched_unix: Some(cache::now_unix()),
+        detail: winner_detail,
+    }
+}
+
+fn classify_reqwest(err: reqwest::Error) -> (SourceOutcome, String) {
+    if err.is_timeout() {
+        (SourceOutcome::TimedOut, format!("timed out: {err}"))
+    } else {
+        (SourceOutcome::Failed, err.to_string())
+    }
+}
+
+/// Read a response body with a hard size cap (D10): streamed chunk by
+/// chunk, so a chunked response without `Content-Length` cannot exceed
+/// the cap in memory either.
+pub(crate) async fn read_body_capped(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> std::result::Result<String, (SourceOutcome, String)> {
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(classify_reqwest)? {
+        if body.len() + chunk.len() > cap {
+            return Err((
+                SourceOutcome::Failed,
+                format!("body exceeds {cap} byte cap"),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Fetch one URL and return only lines that parse as valid bridge
 /// configurations. D10: never accept an arbitrary HTTP 200 — cap the body
-/// size, and treat a captive-portal/error page (no valid lines) as EMPTY,
-/// never as success.
+/// size, refuse https→http downgrades even if the caller's client has a
+/// laxer redirect policy than [`http_client`], and treat a
+/// captive-portal/error page (no valid lines) as EMPTY, never as success.
 async fn fetch_url_lines(
     client: &reqwest::Client,
     url: &str,
     timeout: Duration,
-) -> std::result::Result<Vec<String>, (SourceOutcome, String)> {
-    let classify = |err: reqwest::Error| {
-        if err.is_timeout() {
-            (SourceOutcome::TimedOut, format!("timed out: {err}"))
-        } else {
-            (SourceOutcome::Failed, err.to_string())
-        }
-    };
+) -> std::result::Result<ValidatedLines, (SourceOutcome, String)> {
+    let initial = reqwest::Url::parse(url)
+        .map_err(|e| (SourceOutcome::Failed, format!("invalid source URL: {e}")))?;
+    if !matches!(initial.scheme(), "http" | "https") {
+        return Err((
+            SourceOutcome::Failed,
+            format!("non-http(s) source URL refused: {}", initial.scheme()),
+        ));
+    }
     let response = client
         .get(url)
         .timeout(timeout)
         .send()
         .await
-        .map_err(classify)?;
+        .map_err(classify_reqwest)?;
+    // Defence in depth behind the redirect policy: whatever client the
+    // caller supplied, a downgraded final URL is refused, not read.
+    if initial.scheme() == "https" && response.url().scheme() == "http" {
+        return Err((
+            SourceOutcome::Failed,
+            "https to http redirect downgrade refused".into(),
+        ));
+    }
     if !response.status().is_success() {
         return Err((
             SourceOutcome::Failed,
@@ -233,14 +721,19 @@ async fn fetch_url_lines(
     }
     if response
         .content_length()
-        .is_some_and(|len| len > 8 * 1024 * 1024)
+        .is_some_and(|len| len > MAX_SOURCE_BODY_BYTES as u64)
     {
-        return Err((SourceOutcome::Failed, "body exceeds 8 MiB cap".into()));
+        return Err((
+            SourceOutcome::Failed,
+            format!("body exceeds {MAX_SOURCE_BODY_BYTES} byte cap"),
+        ));
     }
-    let body = response.text().await.map_err(classify)?;
-    if body.len() > 8 * 1024 * 1024 {
-        return Err((SourceOutcome::Failed, "body exceeds 8 MiB cap".into()));
-    }
+    let last_modified_unix = response
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_http_date);
+    let body = read_body_capped(response, MAX_SOURCE_BODY_BYTES).await?;
     let lines: Vec<String> = parse_lines(&body)
         .into_iter()
         .filter(|line| {
@@ -253,7 +746,83 @@ async fn fetch_url_lines(
             "response contained no valid bridge lines — labelled EMPTY, not success".into(),
         ));
     }
-    Ok(lines)
+    Ok(ValidatedLines {
+        lines,
+        last_modified_unix,
+    })
+}
+
+/// Parse an IMF-fixdate `Last-Modified` value
+/// (`Wed, 21 Oct 2015 07:28:00 GMT`) to Unix seconds. Invalid or
+/// non-IMF values return `None` (freshness unknown, never guessed).
+fn parse_http_date(value: &str) -> Option<u64> {
+    let mut parts = value.split_whitespace();
+    let _weekday = parts.next()?; // e.g. "Wed,"
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut time = parts.next()?.split(':');
+    let hour: u32 = time.next()?.parse().ok()?;
+    let minute: u32 = time.next()?.parse().ok()?;
+    let second: u32 = time.next()?.parse().ok()?;
+    if parts.next() != Some("GMT") || parts.next().is_some() {
+        return None;
+    }
+    if !(1970..=9999).contains(&year)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days.checked_mul(86_400)?
+        + i64::from(hour) * 3600
+        + i64::from(minute) * 60
+        + i64::from(second.min(59));
+    u64::try_from(secs).ok()
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = i64::from((month + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 // ------------------------------------------------- §9.2 parallel routes
@@ -271,7 +840,7 @@ pub enum RouteKind {
     /// Via a CDN mirror (jsDelivr / Statically) of the collector repo.
     CdnMirror,
     /// Through a VERIFIED bridge. Labelled stub: returns Unsupported
-    /// until fetching via that bridge's SOCKS endpoint is implemented.
+    /// until fetching through that bridge's SOCKS endpoint is implemented.
     VerifiedBridge,
     /// Built-in default lines shipped with the app (no network).
     BuiltIn,
@@ -290,7 +859,8 @@ pub enum SourceOutcome {
     TimedOut,
     /// Route not implemented / not usable in this build (labelled stub).
     Unsupported,
-    /// Served from cache past its freshness TTL (labelled, D16).
+    /// Served from cache past its freshness TTL, or a valid mirror
+    /// superseded by a fresher one (D10/D16, labelled either way).
     Stale,
 }
 
@@ -301,13 +871,21 @@ pub struct SourceStatus {
     pub source: String,
     pub route: RouteKind,
     pub outcome: SourceOutcome,
-    /// Valid bridge lines this attempt contributed (0 unless Success/Stale).
+    /// Valid bridge lines this attempt contributed (0 unless Success, or
+    /// a cache attempt serving lines).
     pub lines: usize,
     pub detail: String,
     pub elapsed_ms: u64,
     /// Age of cached lines in seconds, for cache attempts (D16).
     #[serde(default)]
     pub cache_age_secs: Option<u64>,
+    /// Transport group this attempt belonged to (D2).
+    #[serde(default)]
+    pub transport: String,
+    /// The response's `Last-Modified` (Unix seconds), when the mirror
+    /// sent one — the evidence behind freshest-valid selection (D10).
+    #[serde(default)]
+    pub last_modified_unix: Option<u64>,
 }
 
 /// Configuration for the §9.2 parallel-route fetch.
@@ -354,28 +932,15 @@ pub struct ParallelFetchResult {
     pub fetched_unix: Option<u64>,
     pub cache_age_secs: Option<u64>,
     pub statuses: Vec<SourceStatus>,
+    /// Per-transport statuses (D2): which groups succeeded live, which
+    /// were served from cache (stale or fresh), and which failed.
+    #[serde(default)]
+    pub transports: Vec<TransportFetchStatus>,
     /// True when at least one source (or labelled cache) gave lines.
     pub ok: bool,
-    /// Human-readable run label: `OK …`, `STALE CACHE …`, or `FAILED …`.
+    /// Human-readable run label: `OK …`, `PARTIAL …`, `STALE CACHE …`,
+    /// or `FAILED …`.
     pub label: String,
-}
-
-impl ParallelFetchResult {
-    fn failed(statuses: Vec<SourceStatus>) -> Self {
-        ParallelFetchResult {
-            lines: Vec::new(),
-            source: String::new(),
-            stale: false,
-            from_cache: false,
-            fetched_unix: None,
-            cache_age_secs: None,
-            statuses,
-            ok: false,
-            label: "FAILED (empty): no source returned valid bridge lines; \
-                    see per-source statuses"
-                .to_string(),
-        }
-    }
 }
 
 fn route_client(
@@ -384,7 +949,8 @@ fn route_client(
 ) -> std::result::Result<reqwest::Client, String> {
     let builder = reqwest::Client::builder()
         .user_agent(concat!("BridgeHop/", env!("CARGO_PKG_VERSION")))
-        .timeout(config.deadline);
+        .timeout(config.deadline)
+        .redirect(redirect_policy());
     let builder = match route {
         RouteKind::Direct | RouteKind::CdnMirror => builder.no_proxy(),
         RouteKind::SystemProxy => builder,
@@ -418,22 +984,28 @@ fn is_cdn_base(base: &str) -> bool {
 struct Attempt {
     source: String,
     route: RouteKind,
+    transport: String,
     /// `Err((outcome, detail))` = labelled non-attempt (stub/bad config).
     client: std::result::Result<reqwest::Client, (SourceOutcome, String)>,
 }
 
+struct AttemptCandidate {
+    index: usize,
+    lines: Vec<String>,
+    status: SourceStatus,
+    last_modified_unix: Option<u64>,
+}
+
 /// Run every attempt in parallel under one shared deadline; collect all
-/// statuses. A dead/slow/empty attempt is a status, never a run failure.
-async fn run_attempts(
-    attempts: Vec<Attempt>,
-    deadline: Instant,
-) -> (Vec<String>, Vec<SourceStatus>) {
+/// candidates and statuses. A dead/slow/empty attempt is a status, never
+/// a run failure.
+async fn run_attempts(attempts: Vec<Attempt>, deadline: Instant) -> Vec<AttemptCandidate> {
     let mut set = tokio::task::JoinSet::new();
     for (index, attempt) in attempts.into_iter().enumerate() {
         set.spawn(async move {
             let started = Instant::now();
-            let (outcome, detail, lines) = match attempt.client {
-                Err((outcome, detail)) => (outcome, detail, Vec::new()),
+            let (outcome, detail, lines, last_modified_unix) = match attempt.client {
+                Err((outcome, detail)) => (outcome, detail, Vec::new(), None),
                 Ok(client) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
@@ -441,6 +1013,7 @@ async fn run_attempts(
                             SourceOutcome::TimedOut,
                             "shared deadline already exceeded".to_string(),
                             Vec::new(),
+                            None,
                         )
                     } else {
                         match tokio::time::timeout(
@@ -449,16 +1022,18 @@ async fn run_attempts(
                         )
                         .await
                         {
-                            Ok(Ok(lines)) => (
+                            Ok(Ok(validated)) => (
                                 SourceOutcome::Success,
-                                format!("{} valid bridge lines", lines.len()),
-                                lines,
+                                format!("{} valid bridge lines", validated.lines.len()),
+                                validated.lines,
+                                validated.last_modified_unix,
                             ),
-                            Ok(Err((outcome, detail))) => (outcome, detail, Vec::new()),
+                            Ok(Err((outcome, detail))) => (outcome, detail, Vec::new(), None),
                             Err(_) => (
                                 SourceOutcome::TimedOut,
                                 "shared deadline exceeded".to_string(),
                                 Vec::new(),
+                                None,
                             ),
                         }
                     }
@@ -472,30 +1047,71 @@ async fn run_attempts(
                 detail,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cache_age_secs: None,
+                transport: attempt.transport,
+                last_modified_unix,
             };
-            (index, lines, status)
+            AttemptCandidate {
+                index,
+                lines,
+                status,
+                last_modified_unix,
+            }
         });
     }
-    let mut collected: Vec<(usize, Vec<String>, SourceStatus)> = Vec::new();
+    let mut collected: Vec<AttemptCandidate> = Vec::new();
     while let Some(joined) = set.join_next().await {
         if let Ok(item) = joined {
             collected.push(item);
         }
     }
-    collected.sort_by_key(|(index, _, _)| *index);
+    collected.sort_by_key(|candidate| candidate.index);
+    collected
+}
+
+/// Freshest-valid merge filter (D10): when mirrors disagree on
+/// `Last-Modified`, attempts known to be older than the freshest valid
+/// response are labelled Stale and their lines are not merged — a stale
+/// CDN must not reintroduce rotated-out bridges. Attempts without a
+/// timestamp are kept (their freshness is unknown, not disproven; the
+/// legacy single-mirror race is stricter because it must pick one).
+/// Returns the merged, de-duplicated lines.
+fn merge_freshest(candidates: &mut [AttemptCandidate]) -> Vec<String> {
+    let freshest = candidates
+        .iter()
+        .filter(|c| c.status.outcome == SourceOutcome::Success)
+        .filter_map(|c| c.last_modified_unix)
+        .max();
     let mut lines = Vec::new();
-    let mut statuses = Vec::new();
-    for (_, attempt_lines, status) in collected {
-        lines.extend(attempt_lines);
-        statuses.push(status);
+    for candidate in candidates.iter_mut() {
+        if candidate.status.outcome != SourceOutcome::Success {
+            continue;
+        }
+        if let (Some(modified), Some(freshest)) = (candidate.last_modified_unix, freshest) {
+            if modified < freshest {
+                candidate.status.outcome = SourceOutcome::Stale;
+                candidate.status.lines = 0;
+                candidate.status.detail = format!(
+                    "valid but stale mirror (Last-Modified unix {modified}, \
+                     freshest valid {freshest}); lines not merged"
+                );
+                candidate.lines.clear();
+                continue;
+            }
+        }
+        lines.extend(candidate.lines.iter().cloned());
     }
-    (dedupe_case_insensitive(lines), statuses)
+    dedupe_case_insensitive(lines)
 }
 
 /// Build the §9.2 attempt list for one collector file: direct + system
 /// proxy (+ user proxy) to each origin mirror, CDN mirrors via the CDN
 /// route, and the labelled verified-bridge stub.
-fn collector_attempts(file: &str, bases: &[&str], config: &RouteConfig) -> Vec<Attempt> {
+fn collector_attempts(
+    transport: &str,
+    file: &str,
+    bases: &[&str],
+    config: &RouteConfig,
+) -> Vec<Attempt> {
     let mut attempts = Vec::new();
     let direct = route_client(RouteKind::Direct, config);
     let system = route_client(RouteKind::SystemProxy, config);
@@ -509,6 +1125,7 @@ fn collector_attempts(file: &str, bases: &[&str], config: &RouteConfig) -> Vec<A
             attempts.push(Attempt {
                 source: url,
                 route: RouteKind::CdnMirror,
+                transport: transport.to_string(),
                 client: direct.clone().map_err(|e| (SourceOutcome::Failed, e)),
             });
             continue;
@@ -517,6 +1134,7 @@ fn collector_attempts(file: &str, bases: &[&str], config: &RouteConfig) -> Vec<A
             attempts.push(Attempt {
                 source: url.clone(),
                 route: RouteKind::Direct,
+                transport: transport.to_string(),
                 client: direct.clone().map_err(|e| (SourceOutcome::Failed, e)),
             });
         }
@@ -524,6 +1142,7 @@ fn collector_attempts(file: &str, bases: &[&str], config: &RouteConfig) -> Vec<A
             attempts.push(Attempt {
                 source: url.clone(),
                 route: RouteKind::SystemProxy,
+                transport: transport.to_string(),
                 client: system.clone().map_err(|e| (SourceOutcome::Failed, e)),
             });
         }
@@ -531,6 +1150,7 @@ fn collector_attempts(file: &str, bases: &[&str], config: &RouteConfig) -> Vec<A
             attempts.push(Attempt {
                 source: url,
                 route: RouteKind::UserProxy,
+                transport: transport.to_string(),
                 client: user.clone().map_err(|e| {
                     let outcome = if e.contains("Unsupported") {
                         SourceOutcome::Unsupported
@@ -546,6 +1166,7 @@ fn collector_attempts(file: &str, bases: &[&str], config: &RouteConfig) -> Vec<A
         attempts.push(Attempt {
             source: format!("verified-bridge:{file}"),
             route: RouteKind::VerifiedBridge,
+            transport: transport.to_string(),
             client: Err((
                 SourceOutcome::Unsupported,
                 "verified-bridge route is a labelled stub: fetching through a \
@@ -558,303 +1179,410 @@ fn collector_attempts(file: &str, bases: &[&str], config: &RouteConfig) -> Vec<A
     attempts
 }
 
-async fn fetch_parallel_collector(
+async fn fetch_parallel_collector_outcome(
     transport: &str,
     category: Category,
     ipv6: bool,
     bases: &[&str],
     config: &RouteConfig,
     deadline: Instant,
-) -> (Vec<String>, Vec<SourceStatus>) {
+) -> TransportOutcome {
     let file = build_file_name(transport, category, ipv6);
-    run_attempts(collector_attempts(&file, bases, config), deadline).await
+    let mut candidates = run_attempts(
+        collector_attempts(transport, &file, bases, config),
+        deadline,
+    )
+    .await;
+    let lines = merge_freshest(&mut candidates);
+    let live_success = candidates
+        .iter()
+        .any(|c| c.status.outcome == SourceOutcome::Success);
+    let source = candidates
+        .iter()
+        .find(|c| c.status.outcome == SourceOutcome::Success)
+        .map(|c| c.status.source.clone())
+        .unwrap_or_default();
+    let detail = if live_success {
+        format!(
+            "{} valid bridge lines merged from freshest valid mirrors",
+            lines.len()
+        )
+    } else {
+        format!("no source returned valid {transport} bridge lines")
+    };
+    TransportOutcome {
+        transport: transport.to_string(),
+        source,
+        lines,
+        statuses: candidates.into_iter().map(|c| c.status).collect(),
+        live_success,
+        builtin: false,
+        from_cache: false,
+        stale: false,
+        cache_age_secs: None,
+        fetched_unix: live_success.then(cache::now_unix),
+        detail,
+    }
 }
 
-/// §9.2: fetch over every route in parallel under one deadline, with a
-/// per-source status for every attempt. Lines from all successful
-/// sources are merged and de-duplicated. One dead source never fails
-/// the run; if nothing returns valid lines the result is `ok == false`
-/// with a `FAILED (empty)` label — never an empty success.
-pub async fn fetch_parallel(selection: &Selection, config: &RouteConfig) -> ParallelFetchResult {
-    fetch_parallel_from(selection, MIRROR_BASES, config).await
-}
-
-async fn fetch_parallel_from(
+/// Fetch every transport group in the selection over every route,
+/// concurrently under one shared deadline (D21), one outcome per group.
+async fn fetch_parallel_outcomes(
     selection: &Selection,
     bases: &[&str],
     config: &RouteConfig,
-) -> ParallelFetchResult {
+) -> Vec<TransportOutcome> {
     let deadline = Instant::now() + config.deadline;
     let transport = selection.transport.trim().to_ascii_lowercase();
-
-    if transport != "all" && !COLLECTOR_TRANSPORTS.contains(&transport.as_str()) {
-        if let Some(lines) = builtin::built_in(&transport) {
-            let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-            return ParallelFetchResult {
-                source: format!("built-in:{transport}"),
-                label: format!("OK: {} built-in lines (no network)", lines.len()),
-                statuses: vec![SourceStatus {
-                    source: format!("built-in:{transport}"),
-                    route: RouteKind::BuiltIn,
-                    outcome: SourceOutcome::Success,
-                    lines: lines.len(),
-                    detail: "built-in defaults shipped with the app".to_string(),
-                    elapsed_ms: 0,
-                    cache_age_secs: None,
-                }],
-                lines,
-                stale: false,
-                from_cache: false,
-                fetched_unix: Some(cache::now_unix()),
-                cache_age_secs: None,
-                ok: true,
-            };
+    if transport != "all" {
+        if let Some(outcome) = builtin_outcome(&transport) {
+            return vec![outcome];
         }
+        return vec![
+            fetch_parallel_collector_outcome(
+                &transport,
+                selection.category,
+                selection.ipv6,
+                bases,
+                config,
+                deadline,
+            )
+            .await,
+        ];
     }
-
-    let transports: Vec<&str> = if transport == "all" {
-        COLLECTOR_TRANSPORTS.to_vec()
-    } else {
-        vec![transport.as_str()]
-    };
-    // All transports share the one deadline and run concurrently.
     let mut set = tokio::task::JoinSet::new();
-    for (index, t) in transports.iter().enumerate() {
-        let t = (*t).to_string();
+    for (index, transport) in COLLECTOR_TRANSPORTS.iter().enumerate() {
+        let transport = (*transport).to_string();
         let bases: Vec<String> = bases.iter().map(|b| b.to_string()).collect();
         let config = config.clone();
         let (category, ipv6) = (selection.category, selection.ipv6);
         set.spawn(async move {
             let base_refs: Vec<&str> = bases.iter().map(|b| b.as_str()).collect();
-            let result =
-                fetch_parallel_collector(&t, category, ipv6, &base_refs, &config, deadline).await;
-            (index, t, result)
+            (
+                index,
+                fetch_parallel_collector_outcome(
+                    &transport, category, ipv6, &base_refs, &config, deadline,
+                )
+                .await,
+            )
         });
     }
-    type TransportResult = (usize, String, (Vec<String>, Vec<SourceStatus>));
-    let mut per_transport: Vec<TransportResult> = Vec::new();
+    for (offset, (name, _)) in builtin::ALL.iter().enumerate() {
+        let index = COLLECTOR_TRANSPORTS.len() + offset;
+        let name = *name;
+        set.spawn(async move {
+            (
+                index,
+                builtin_outcome(name).expect("shipped built-in pool always resolves"),
+            )
+        });
+    }
+    let mut outcomes: Vec<(usize, TransportOutcome)> = Vec::new();
     while let Some(joined) = set.join_next().await {
         if let Ok(item) = joined {
-            per_transport.push(item);
+            outcomes.push(item);
         }
     }
-    per_transport.sort_by_key(|(index, _, _)| *index);
+    outcomes.sort_by_key(|(index, _)| *index);
+    outcomes.into_iter().map(|(_, outcome)| outcome).collect()
+}
 
-    let mut lines: Vec<String> = Vec::new();
-    let mut statuses: Vec<SourceStatus> = Vec::new();
-    let mut winning: Vec<String> = Vec::new();
-    for (_, t, (t_lines, t_statuses)) in per_transport {
-        if !t_lines.is_empty() {
-            winning.push(t);
-        }
-        lines.extend(t_lines);
-        statuses.extend(t_statuses);
+/// Honest run label from per-transport outcomes (D2): partial success and
+/// cache-served groups are named, never folded into a plain OK.
+fn outcomes_label(outcomes: &[TransportOutcome], lines_len: usize) -> (bool, String) {
+    if lines_len == 0 {
+        return (
+            false,
+            "FAILED (empty): no source returned valid bridge lines; \
+             see per-source statuses"
+                .to_string(),
+        );
     }
-    if transport == "all" {
-        for (name, builtin_lines) in builtin::ALL {
-            lines.extend(builtin_lines.iter().map(|s| s.to_string()));
-            winning.push((*name).to_string());
-            statuses.push(SourceStatus {
-                source: format!("built-in:{name}"),
-                route: RouteKind::BuiltIn,
-                outcome: SourceOutcome::Success,
-                lines: builtin_lines.len(),
-                detail: "built-in defaults shipped with the app".to_string(),
-                elapsed_ms: 0,
-                cache_age_secs: None,
-            });
-        }
-    }
-    let lines = dedupe_case_insensitive(lines);
-    if lines.is_empty() {
-        return ParallelFetchResult::failed(statuses);
-    }
-    let succeeded = statuses
+    let live: Vec<&str> = outcomes
         .iter()
-        .filter(|s| s.outcome == SourceOutcome::Success)
-        .count();
-    ParallelFetchResult {
-        label: format!(
-            "OK: {} lines merged from {succeeded}/{} source attempts",
-            lines.len(),
-            statuses.len()
-        ),
-        source: format!("parallel:{}", winning.join("+")),
-        lines,
-        stale: false,
-        from_cache: false,
-        fetched_unix: Some(cache::now_unix()),
-        cache_age_secs: None,
-        statuses,
-        ok: true,
-    }
-}
-
-/// Apply the labelled cache fallback to a failed parallel fetch (D16):
-/// cached lines are served only with their age, marked stale past the
-/// freshness TTL; no cache means the labelled failure stands.
-fn apply_cache_fallback(
-    mut report: ParallelFetchResult,
-    entry: Option<cache::CacheEntry>,
-    transport: &str,
-    now: u64,
-) -> ParallelFetchResult {
-    if report.ok {
-        return report;
-    }
-    let Some(entry) = entry.filter(|e| !e.lines.is_empty()) else {
-        return report;
-    };
-    let age = entry.age_secs(now);
-    let stale = !entry.is_fresh(now);
-    report.statuses.push(SourceStatus {
-        source: format!("cache:{transport}"),
-        route: RouteKind::Cache,
-        outcome: if stale {
-            SourceOutcome::Stale
-        } else {
-            SourceOutcome::Success
-        },
-        lines: entry.lines.len(),
-        detail: format!(
-            "served from on-disk cache, {age}s old{}",
-            if stale {
-                " (stale, past freshness TTL)"
-            } else {
-                ""
-            }
-        ),
-        elapsed_ms: 0,
-        cache_age_secs: Some(age),
-    });
-    report.lines = entry.lines;
-    report.source = format!("cache:{transport}");
-    report.stale = stale;
-    report.from_cache = true;
-    report.fetched_unix = Some(entry.updated_unix);
-    report.cache_age_secs = Some(age);
-    report.ok = true;
-    report.label = if stale {
-        format!(
-            "STALE CACHE: every live source failed; serving {} cached lines, {age}s old",
-            report.lines.len()
-        )
+        .filter(|o| o.live_success && !o.lines.is_empty())
+        .map(|o| o.transport.as_str())
+        .collect();
+    let cached: Vec<&TransportOutcome> = outcomes
+        .iter()
+        .filter(|o| !o.live_success && o.from_cache && !o.lines.is_empty())
+        .collect();
+    let failed: Vec<&str> = outcomes
+        .iter()
+        .filter(|o| o.lines.is_empty())
+        .map(|o| o.transport.as_str())
+        .collect();
+    let stale_names: Vec<&str> = outcomes
+        .iter()
+        .filter(|o| o.stale && !o.lines.is_empty())
+        .map(|o| o.transport.as_str())
+        .collect();
+    let stale_suffix = if stale_names.is_empty() {
+        String::new()
     } else {
-        format!(
-            "CACHE: every live source failed; serving {} cached lines, {age}s old",
-            report.lines.len()
-        )
+        format!("; stale: {}", stale_names.join(", "))
     };
-    report
+    if cached.is_empty() && failed.is_empty() {
+        let succeeded = outcomes
+            .iter()
+            .flat_map(|o| o.statuses.iter())
+            .filter(|s| s.outcome == SourceOutcome::Success)
+            .count();
+        let attempts: usize = outcomes.iter().map(|o| o.statuses.len()).sum();
+        return (
+            true,
+            format!(
+                "OK: {lines_len} lines merged from {succeeded}/{attempts} source attempts{stale_suffix}"
+            ),
+        );
+    }
+    if live.is_empty() && !cached.is_empty() {
+        let age = cached
+            .iter()
+            .filter_map(|o| o.cache_age_secs)
+            .max()
+            .unwrap_or(0);
+        let any_stale = cached.iter().any(|o| o.stale);
+        return (
+            true,
+            format!(
+                "{}: every live source failed; serving {lines_len} cached lines, {age}s old{stale_suffix}",
+                if any_stale { "STALE CACHE" } else { "CACHE" }
+            ),
+        );
+    }
+    let mut parts = vec![format!(
+        "PARTIAL: {lines_len} lines; live: {}",
+        if live.is_empty() {
+            "none".to_string()
+        } else {
+            live.join(", ")
+        }
+    )];
+    if !cached.is_empty() {
+        let names: Vec<String> = cached
+            .iter()
+            .map(|o| {
+                format!(
+                    "{} ({}s old{})",
+                    o.transport,
+                    o.cache_age_secs.unwrap_or(0),
+                    if o.stale { ", stale" } else { "" }
+                )
+            })
+            .collect();
+        parts.push(format!("from cache: {}", names.join(", ")));
+    }
+    if !failed.is_empty() {
+        parts.push(format!("failed: {}", failed.join(", ")));
+    }
+    (true, format!("{}{stale_suffix}", parts.join("; ")))
 }
 
-/// Parallel-route fetch with the on-disk cache: success refreshes the
-/// cache (never shrinking good data, D2); failure falls back to labelled
-/// cached lines or stays a labelled failure.
+fn build_parallel_result(
+    selection: &Selection,
+    outcomes: Vec<TransportOutcome>,
+) -> ParallelFetchResult {
+    let lines = outcomes_lines(&outcomes);
+    let (ok, label) = outcomes_label(&outcomes, lines.len());
+    let transport = selection.transport.trim().to_ascii_lowercase();
+    let source = if transport != "all" {
+        outcomes
+            .first()
+            .map(|o| o.source.clone())
+            .unwrap_or_default()
+    } else {
+        let winning: Vec<&str> = outcomes
+            .iter()
+            .filter(|o| !o.lines.is_empty())
+            .map(|o| o.transport.as_str())
+            .collect();
+        format!("parallel:{}", winning.join("+"))
+    };
+    // A single built-in pool keeps its explicit no-network label.
+    let label = if transport != "all" && outcomes.len() == 1 && outcomes[0].builtin && ok {
+        if outcomes[0].from_cache {
+            format!(
+                "OK: {} refreshed built-in lines from cache, {}s old{} (no network)",
+                lines.len(),
+                outcomes[0].cache_age_secs.unwrap_or(0),
+                if outcomes[0].stale { ", stale" } else { "" }
+            )
+        } else {
+            format!("OK: {} built-in lines (no network)", lines.len())
+        }
+    } else {
+        label
+    };
+    ParallelFetchResult {
+        stale: outcomes.iter().any(|o| o.stale && !o.lines.is_empty()),
+        from_cache: outcomes.iter().any(|o| o.from_cache && !o.lines.is_empty()),
+        fetched_unix: outcomes.iter().filter_map(|o| o.fetched_unix).min(),
+        cache_age_secs: outcomes.iter().filter_map(|o| o.cache_age_secs).max(),
+        statuses: outcomes.iter().flat_map(|o| o.statuses.clone()).collect(),
+        transports: outcomes.iter().map(|o| o.transport_status()).collect(),
+        lines,
+        source,
+        ok,
+        label,
+    }
+}
+
+/// §9.2: fetch over every route in parallel under one deadline, with a
+/// per-source status for every attempt and a per-transport status for
+/// every group (D2). Lines from the freshest valid sources are merged
+/// and de-duplicated (D10). One dead source never fails the run; if
+/// nothing returns valid lines the result is `ok == false` with a
+/// `FAILED (empty)` label — never an empty success.
+pub async fn fetch_parallel(selection: &Selection, config: &RouteConfig) -> ParallelFetchResult {
+    let outcomes = fetch_parallel_outcomes(selection, MIRROR_BASES, config).await;
+    build_parallel_result(selection, outcomes)
+}
+
+#[cfg(test)]
+async fn fetch_parallel_from(
+    selection: &Selection,
+    bases: &[&str],
+    config: &RouteConfig,
+) -> ParallelFetchResult {
+    let outcomes = fetch_parallel_outcomes(selection, bases, config).await;
+    build_parallel_result(selection, outcomes)
+}
+
+/// Merge fetch outcomes with the cache, per transport (D2): live
+/// collector successes become cache updates; failed groups are served
+/// from their cached group, labelled with age/staleness (D16); built-in
+/// pools are never written to the collector cache (refreshed built-ins
+/// have their own cache entry). Returns the updates to persist.
+fn merge_outcomes_with_cache(
+    outcomes: &mut [TransportOutcome],
+    cached_groups: &BTreeMap<String, cache::TransportCacheEntry>,
+    now: u64,
+) -> Vec<(String, Vec<String>)> {
+    let mut updates = Vec::new();
+    for outcome in outcomes.iter_mut() {
+        if outcome.live_success {
+            if !outcome.builtin && !outcome.lines.is_empty() {
+                updates.push((outcome.transport.clone(), outcome.lines.clone()));
+            }
+            continue;
+        }
+        let Some(group) = cached_groups
+            .get(&outcome.transport)
+            .filter(|group| !group.lines.is_empty())
+        else {
+            continue;
+        };
+        let age = group.age_secs(now);
+        let stale = !group.is_fresh(now);
+        outcome.statuses.push(SourceStatus {
+            source: format!("cache:{}", outcome.transport),
+            route: RouteKind::Cache,
+            outcome: if stale {
+                SourceOutcome::Stale
+            } else {
+                SourceOutcome::Success
+            },
+            lines: group.lines.len(),
+            detail: format!(
+                "served from on-disk cache, {age}s old{}",
+                if stale {
+                    " (stale, past freshness TTL)"
+                } else {
+                    ""
+                }
+            ),
+            elapsed_ms: 0,
+            cache_age_secs: Some(age),
+            transport: outcome.transport.clone(),
+            last_modified_unix: None,
+        });
+        outcome.lines = group.lines.clone();
+        outcome.source = format!("cache:{}", outcome.transport);
+        outcome.from_cache = true;
+        outcome.stale = stale;
+        outcome.cache_age_secs = Some(age);
+        outcome.fetched_unix = Some(group.updated_unix);
+        outcome.detail = format!(
+            "live fetch failed; served from cache, {age}s old{}",
+            if stale { " (stale)" } else { "" }
+        );
+    }
+    updates
+}
+
+/// Cached groups available to a selection: its own cache entry's groups,
+/// plus — for `all` — each collector transport's single-selection entry,
+/// so a transport fetched alone can still rescue an `all` run (D2).
+fn cached_groups_for(selection: &Selection) -> BTreeMap<String, cache::TransportCacheEntry> {
+    let mut groups = cache::get(&cache_key(selection))
+        .map(|entry| entry.transport_entries())
+        .unwrap_or_default();
+    if selection.transport.trim().eq_ignore_ascii_case("all") {
+        for transport in COLLECTOR_TRANSPORTS {
+            if !groups.contains_key(*transport) {
+                let single = Selection {
+                    transport: transport.to_string(),
+                    category: selection.category,
+                    ipv6: selection.ipv6,
+                };
+                if let Some(group) =
+                    cache::get(&cache_key(&single)).and_then(|e| e.transport_entry(transport))
+                {
+                    groups.insert(transport.to_string(), group);
+                }
+            }
+        }
+    }
+    groups
+}
+
+/// Parallel-route fetch with the on-disk cache: per transport, success
+/// refreshes that group (never shrinking good data, D2) and failure
+/// falls back to that group's labelled cached lines — a partial failure
+/// yields a labelled PARTIAL result, not a wholesale stale aggregate.
 pub async fn fetch_parallel_with_cache(
     selection: &Selection,
     config: &RouteConfig,
 ) -> ParallelFetchResult {
-    let key = cache_key(selection);
-    let report = fetch_parallel(selection, config).await;
-    if report.ok && !report.from_cache {
-        let mut report = report;
-        report.fetched_unix = Some(cache::put(&key, &report.lines));
-        return report;
-    }
-    apply_cache_fallback(
-        report,
-        cache::get(&key),
-        &selection.transport,
+    let mut outcomes = fetch_parallel_outcomes(selection, MIRROR_BASES, config).await;
+    let updates = merge_outcomes_with_cache(
+        &mut outcomes,
+        &cached_groups_for(selection),
         cache::now_unix(),
-    )
+    );
+    if !updates.is_empty() {
+        cache::put_transports(&cache_key(selection), &updates);
+    }
+    build_parallel_result(selection, outcomes)
 }
 
-/// Aggregate every collector transport for the chosen category/IP version, plus all built-ins.
-/// Transports are fetched concurrently (§9.2); one dead transport never
-/// fails the aggregate.
-async fn fetch_all(
-    category: Category,
-    ipv6: bool,
-    client: &reqwest::Client,
-) -> Result<FetchResult> {
-    let mut aggregate: Vec<String> = Vec::new();
-    let mut sources: Vec<String> = Vec::new();
-
-    let mut set = tokio::task::JoinSet::new();
-    for (index, transport) in COLLECTOR_TRANSPORTS.iter().enumerate() {
-        let client = client.clone();
-        let transport = *transport;
-        set.spawn(async move {
-            (
-                index,
-                transport,
-                fetch_collector(transport, category, ipv6, &client).await,
-            )
-        });
-    }
-    let mut results: Vec<(usize, &str, Result<FetchResult>)> = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok(item) = joined {
-            results.push(item);
-        }
-    }
-    results.sort_by_key(|(index, _, _)| *index);
-    for (_, transport, result) in results {
-        if let Ok(result) = result {
-            aggregate.extend(result.lines);
-            sources.push(transport.to_string());
-        }
-    }
-
-    for (name, lines) in builtin::ALL {
-        aggregate.extend(lines.iter().map(|s| s.to_string()));
-        sources.push((*name).to_string());
-    }
-
-    let deduped = dedupe_case_insensitive(aggregate);
-    if deduped.is_empty() {
-        return Err(Error::Network(
-            "no bridges available from any source".to_string(),
-        ));
-    }
-
-    Ok(FetchResult::fresh(
-        deduped,
-        format!("all:{}", sources.join("+")),
-    ))
-}
-
-/// Fetch with an on-disk cache: a successful fetch refreshes the cache; a failed fetch falls back
-/// to the most recent cached lines (marked `stale`) so bridges remain available offline.
+/// Fetch with an on-disk cache, per transport (D2): successful groups
+/// refresh their cache entry; failed groups fall back to their cached
+/// lines, marked stale past the freshness TTL with their age (D16), so
+/// bridges remain available offline without one transport's failure
+/// discarding another's success.
 pub async fn fetch_with_cache(
     selection: &Selection,
     client: &reqwest::Client,
 ) -> Result<FetchResult> {
-    let key = cache_key(selection);
-    match fetch(selection, client).await {
-        Ok(mut result) => {
-            result.fetched_unix = Some(cache::put(&key, &result.lines));
-            Ok(result)
-        }
-        Err(err) => match cache::get(&key) {
-            Some(entry) if !entry.lines.is_empty() => {
-                // D16: cached lines are served with their age, and marked
-                // stale once past the freshness TTL — never as current.
-                let now = cache::now_unix();
-                Ok(FetchResult {
-                    lines: entry.lines.clone(),
-                    source: format!("cache:{}", selection.transport),
-                    stale: !entry.is_fresh(now),
-                    from_cache: true,
-                    fetched_unix: Some(entry.updated_unix),
-                    cache_age_secs: Some(entry.age_secs(now)),
-                    statuses: Vec::new(),
-                })
-            }
-            _ => Err(err),
-        },
+    let mut outcomes = fetch_outcomes(selection, client).await;
+    let updates = merge_outcomes_with_cache(
+        &mut outcomes,
+        &cached_groups_for(selection),
+        cache::now_unix(),
+    );
+    if !updates.is_empty() {
+        cache::put_transports(&cache_key(selection), &updates);
     }
+    let result = build_fetch_result(selection, outcomes);
+    if result.lines.is_empty() {
+        return Err(Error::Network(format!(
+            "no bridges available from any source for {}",
+            selection.transport.trim().to_ascii_lowercase()
+        )));
+    }
+    Ok(result)
 }
 
 /// Stable cache key for a selection.
@@ -951,8 +1679,17 @@ mod tests {
             ipv6: false,
         };
         let result = fetch(&selection, &client).await.unwrap();
-        assert_eq!(result.lines.len(), builtin::SNOWFLAKE.len());
-        assert_eq!(result.source, "built-in:snowflake");
+        assert!(!result.lines.is_empty());
+        // Shipped static lines, or a previously refreshed group labelled
+        // as such (D21) — either way the source names the transport.
+        assert!(
+            result.source == "built-in:snowflake"
+                || result.source == "built-in-refreshed:snowflake",
+            "{}",
+            result.source
+        );
+        assert_eq!(result.transports.len(), 1);
+        assert_eq!(result.transports[0].transport, "snowflake");
     }
 
     #[tokio::test]
@@ -980,14 +1717,70 @@ mod tests {
         );
     }
 
+    // ---- D10: redirect policy + Last-Modified parsing (pure, offline).
+
+    #[test]
+    fn redirect_decision_refuses_downgrade_excess_and_bad_schemes() {
+        let https = reqwest::Url::parse("https://example.com/list.txt").unwrap();
+        let https2 = reqwest::Url::parse("https://cdn.example.com/list.txt").unwrap();
+        let http = reqwest::Url::parse("http://example.com/list.txt").unwrap();
+        let ftp = reqwest::Url::parse("ftp://example.com/list.txt").unwrap();
+        // https -> https within the limit follows.
+        assert!(redirect_decision(std::slice::from_ref(&https), &https2).is_ok());
+        // https -> http is a downgrade, refused even as the first hop.
+        let err = redirect_decision(std::slice::from_ref(&https), &http).unwrap_err();
+        assert!(err.contains("downgrade"), "{err}");
+        // A downgrade later in the chain is refused too.
+        assert!(redirect_decision(&[https.clone(), https2.clone()], &http).is_err());
+        // http -> https upgrade is fine (localhost mocks, captive portals).
+        assert!(redirect_decision(std::slice::from_ref(&http), &https).is_ok());
+        // Non-http(s) schemes never follow.
+        assert!(redirect_decision(std::slice::from_ref(&https), &ftp).is_err());
+        // The limit: MAX_REDIRECTS hops follow, one more is refused.
+        // `previous` includes the initial URL.
+        let chain: Vec<reqwest::Url> = (0..=MAX_REDIRECTS)
+            .map(|i| reqwest::Url::parse(&format!("https://example.com/{i}")).unwrap())
+            .collect();
+        assert!(redirect_decision(&chain[..MAX_REDIRECTS], &https2).is_ok());
+        let err = redirect_decision(&chain, &https2).unwrap_err();
+        assert!(err.contains("too many redirects"), "{err}");
+    }
+
+    #[test]
+    fn http_date_parser_reads_last_modified() {
+        assert_eq!(
+            parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1_445_412_480)
+        );
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_http_date("Sat, 29 Feb 2020 12:00:00 GMT"),
+            Some(1_582_977_600)
+        );
+        // Invalid dates are unknown freshness, never a guessed timestamp.
+        assert_eq!(parse_http_date("Wed, 32 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(parse_http_date("Wed, 29 Feb 2019 07:28:00 GMT"), None);
+        assert_eq!(parse_http_date("Wed, 21 Foo 2015 07:28:00 GMT"), None);
+        assert_eq!(parse_http_date("21 Oct 2015"), None);
+        assert_eq!(parse_http_date(""), None);
+    }
+
     // ---- §9.2 parallel routes: local mock servers only, no live network.
 
     const LINE_A: &str = "1.2.3.4:8080 A7E7616C91B2FD83005B986A816EE9365F1360F4";
     const LINE_B: &str = "5.6.7.8:443 03FB5AF28A45562076CA5520CCAF05D7F15330E8";
+    const LM_OLD: &str = "last-modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n";
+    const LM_NEW: &str = "last-modified: Wed, 21 Oct 2026 07:28:00 GMT\r\n";
 
     /// One-shot-per-connection HTTP mock: reads the request head, waits
-    /// `delay`, replies `status` with `body`. Returns its base URL.
-    async fn mock_base(status: u16, body: &'static str, delay: Duration) -> String {
+    /// `delay`, replies `status` with extra `headers` and `body`.
+    /// Returns its base URL.
+    async fn mock_base_headers(
+        status: u16,
+        body: &'static str,
+        delay: Duration,
+        headers: &'static str,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1000,7 +1793,7 @@ mod tests {
                         tokio::time::sleep(delay).await;
                     }
                     let response = format!(
-                        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} X\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(response.as_bytes()).await;
@@ -1008,6 +1801,10 @@ mod tests {
             }
         });
         format!("http://{addr}/")
+    }
+
+    async fn mock_base(status: u16, body: &'static str, delay: Duration) -> String {
+        mock_base_headers(status, body, delay, "").await
     }
 
     fn test_config() -> RouteConfig {
@@ -1045,6 +1842,10 @@ mod tests {
             .statuses
             .iter()
             .any(|s| s.outcome == SourceOutcome::Success));
+        // D2: every status is tagged with its transport group.
+        assert!(result.statuses.iter().all(|s| s.transport == "obfs4"));
+        assert_eq!(result.transports.len(), 1);
+        assert_eq!(result.transports[0].outcome, SourceOutcome::Success);
         // The verified-bridge route is present and honestly Unsupported.
         let stub = result
             .statuses
@@ -1073,6 +1874,7 @@ mod tests {
             .statuses
             .iter()
             .any(|s| s.outcome == SourceOutcome::Empty));
+        assert_eq!(result.transports[0].outcome, SourceOutcome::Empty);
     }
 
     #[tokio::test]
@@ -1149,32 +1951,302 @@ mod tests {
         assert_eq!(result.lines.len(), 2, "duplicate line merged once");
     }
 
-    #[test]
-    fn stale_cache_fallback_is_labelled_with_age() {
-        let failed = ParallelFetchResult::failed(vec![]);
-        let now = 2_000_000;
-        let entry = cache::CacheEntry {
-            updated_unix: now - cache::FRESH_TTL_SECS - 3600,
-            lines: vec![LINE_A.to_string()],
-        };
-        let report = apply_cache_fallback(failed, Some(entry), "obfs4", now);
-        assert!(report.ok);
-        assert!(report.stale);
-        assert!(report.from_cache);
-        assert!(report.label.starts_with("STALE CACHE"), "{}", report.label);
-        assert_eq!(report.cache_age_secs, Some(cache::FRESH_TTL_SECS + 3600));
-        assert!(report
+    #[tokio::test]
+    async fn parallel_stale_mirror_is_superseded_not_merged() {
+        // D10: the fast stale CDN must not reintroduce its rotated-out
+        // line when a fresher mirror answered in the same run.
+        let stale = mock_base_headers(200, LINE_A, Duration::ZERO, LM_OLD).await;
+        let fresh = mock_base_headers(200, LINE_B, Duration::from_millis(100), LM_NEW).await;
+        let bases: Vec<&str> = vec![stale.as_str(), fresh.as_str()];
+        let result = fetch_parallel_from(&obfs4_selection(), &bases, &test_config()).await;
+        assert!(result.ok, "label: {}", result.label);
+        assert_eq!(result.lines, vec![LINE_B.to_string()]);
+        let stale_status = result
             .statuses
             .iter()
-            .any(|s| s.route == RouteKind::Cache && s.outcome == SourceOutcome::Stale));
+            .find(|s| s.source.starts_with(&stale))
+            .expect("stale mirror status");
+        assert_eq!(stale_status.outcome, SourceOutcome::Stale);
+        assert_eq!(stale_status.lines, 0);
+        assert!(stale_status.last_modified_unix.is_some());
+        let fresh_status = result
+            .statuses
+            .iter()
+            .find(|s| s.source.starts_with(&fresh))
+            .expect("fresh mirror status");
+        assert_eq!(fresh_status.outcome, SourceOutcome::Success);
+        assert!(fresh_status.last_modified_unix > stale_status.last_modified_unix);
+    }
+
+    #[tokio::test]
+    async fn legacy_freshest_valid_mirror_wins_over_fast_stale() {
+        // D10: first-to-answer is stale; a fresher mirror answers inside
+        // the grace window and must win. A hanging mirror is reported
+        // TimedOut after the grace window, not awaited for 30 s.
+        let stale = mock_base_headers(200, LINE_A, Duration::ZERO, LM_OLD).await;
+        let fresh = mock_base_headers(200, LINE_B, Duration::from_millis(200), LM_NEW).await;
+        let hanging = mock_base(200, LINE_A, Duration::from_secs(30)).await;
+        let bases: Vec<&str> = vec![stale.as_str(), fresh.as_str(), hanging.as_str()];
+        let client = http_client();
+        let started = Instant::now();
+        let outcome = fetch_collector_outcome(
+            "obfs4",
+            Category::Tested,
+            false,
+            &bases,
+            &client,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "grace window must bound the race, took {:?}",
+            started.elapsed()
+        );
+        assert!(outcome.live_success);
+        assert_eq!(outcome.lines, vec![LINE_B.to_string()]);
+        assert!(outcome.source.starts_with(&fresh));
+        let stale_status = outcome
+            .statuses
+            .iter()
+            .find(|s| s.source.starts_with(&stale))
+            .expect("stale mirror status");
+        assert_eq!(stale_status.outcome, SourceOutcome::Stale);
+        assert_eq!(stale_status.lines, 0);
+        let hanging_status = outcome
+            .statuses
+            .iter()
+            .find(|s| s.source.starts_with(&hanging))
+            .expect("hanging mirror status");
+        assert_eq!(hanging_status.outcome, SourceOutcome::TimedOut);
+        assert!(
+            hanging_status.detail.contains("grace"),
+            "{}",
+            hanging_status.detail
+        );
+        assert!(outcome.statuses.iter().all(|s| s.transport == "obfs4"));
+    }
+
+    #[tokio::test]
+    async fn legacy_redirect_is_followed_and_loop_is_refused() {
+        // D10: one redirect hop to a valid list follows; a redirect loop
+        // hits the limit and is a labelled failure, not a hang.
+        let good = mock_base(200, LINE_A, Duration::ZERO).await;
+        let location: &'static str =
+            Box::leak(format!("location: {good}obfs4_tested.txt\r\n").into_boxed_str());
+        let redirecting = mock_base_headers(302, "", Duration::ZERO, location).await;
+        let client = http_client();
+        let outcome = fetch_collector_outcome(
+            "obfs4",
+            Category::Tested,
+            false,
+            &[redirecting.as_str()],
+            &client,
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(outcome.live_success, "statuses: {:?}", outcome.statuses);
+        assert_eq!(outcome.lines, vec![LINE_A.to_string()]);
+
+        // Self-redirecting mock: Location points at itself.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 302 X\r\nlocation: http://{addr}/loop.txt\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let looping = format!("http://{addr}/");
+        let started = Instant::now();
+        let outcome = fetch_collector_outcome(
+            "obfs4",
+            Category::Tested,
+            false,
+            &[looping.as_str()],
+            &client,
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!outcome.live_success);
+        assert!(outcome.lines.is_empty());
+        assert!(
+            outcome
+                .statuses
+                .iter()
+                .any(|s| s.outcome == SourceOutcome::Failed
+                    && s.detail.to_ascii_lowercase().contains("redirect")),
+            "statuses: {:?}",
+            outcome.statuses
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_all_transport_groups_fetch_concurrently() {
+        // D21: obfs4+webtunnel+vanilla groups (plus built-ins) run
+        // concurrently under one deadline, not sequentially per group.
+        // Each group takes ~600 ms; sequential would exceed 1.8 s.
+        let base = mock_base(200, LINE_A, Duration::from_millis(600)).await;
+        let selection = Selection {
+            transport: "all".to_string(),
+            category: Category::Tested,
+            ipv6: false,
+        };
+        let started = Instant::now();
+        let result = fetch_parallel_from(&selection, &[base.as_str()], &test_config()).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "transport groups must fetch concurrently, took {:?}",
+            started.elapsed()
+        );
+        assert!(result.ok, "label: {}", result.label);
+        for transport in ["obfs4", "webtunnel", "vanilla", "snowflake", "meek-azure"] {
+            let status = result
+                .transports
+                .iter()
+                .find(|t| t.transport == transport)
+                .unwrap_or_else(|| panic!("missing transport status for {transport}"));
+            assert_eq!(
+                status.outcome,
+                SourceOutcome::Success,
+                "{transport}: {}",
+                status.detail
+            );
+            assert!(status.lines > 0);
+        }
+    }
+
+    // ---- D2: per-transport cache merge (pure, offline).
+
+    fn outcome(transport: &str, lines: Vec<String>, live_success: bool) -> TransportOutcome {
+        TransportOutcome {
+            transport: transport.to_string(),
+            source: if live_success {
+                format!("https://mirror.example/{transport}.txt")
+            } else {
+                String::new()
+            },
+            lines,
+            statuses: vec![SourceStatus {
+                source: format!("https://mirror.example/{transport}.txt"),
+                route: RouteKind::Direct,
+                outcome: if live_success {
+                    SourceOutcome::Success
+                } else {
+                    SourceOutcome::Failed
+                },
+                lines: 0,
+                detail: String::new(),
+                elapsed_ms: 0,
+                cache_age_secs: None,
+                transport: transport.to_string(),
+                last_modified_unix: None,
+            }],
+            live_success,
+            builtin: false,
+            from_cache: false,
+            stale: false,
+            cache_age_secs: None,
+            fetched_unix: live_success.then_some(2_000_000),
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn partial_failure_serves_failed_transport_from_its_own_cache() {
+        // D2: obfs4 succeeds live, webtunnel fails. Webtunnel's cached
+        // group is served labelled stale; only obfs4 becomes a cache
+        // update. The run is PARTIAL, never a plain OK or wholesale stale.
+        let now = 2_000_000 + cache::FRESH_TTL_SECS + 3600;
+        let mut outcomes = vec![
+            outcome("obfs4", vec![LINE_A.to_string()], true),
+            outcome("webtunnel", Vec::new(), false),
+        ];
+        let mut cached = BTreeMap::new();
+        cached.insert(
+            "webtunnel".to_string(),
+            cache::TransportCacheEntry {
+                updated_unix: 2_000_000,
+                lines: vec![LINE_B.to_string()],
+            },
+        );
+        let updates = merge_outcomes_with_cache(&mut outcomes, &cached, now);
+        assert_eq!(updates.len(), 1, "only the live success updates the cache");
+        assert_eq!(updates[0].0, "obfs4");
+        let selection = Selection {
+            transport: "all".to_string(),
+            category: Category::Tested,
+            ipv6: false,
+        };
+        let result = build_parallel_result(&selection, outcomes);
+        assert!(result.ok);
+        assert!(result.label.starts_with("PARTIAL"), "{}", result.label);
+        assert!(result.label.contains("webtunnel"), "{}", result.label);
+        assert!(result.stale && result.from_cache);
+        assert_eq!(result.lines.len(), 2, "live + cached lines both served");
+        let webtunnel = result
+            .transports
+            .iter()
+            .find(|t| t.transport == "webtunnel")
+            .unwrap();
+        assert_eq!(webtunnel.outcome, SourceOutcome::Stale);
+        assert!(webtunnel.from_cache && webtunnel.stale);
+        assert_eq!(webtunnel.cache_age_secs, Some(cache::FRESH_TTL_SECS + 3600));
+        let obfs4 = result
+            .transports
+            .iter()
+            .find(|t| t.transport == "obfs4")
+            .unwrap();
+        assert_eq!(obfs4.outcome, SourceOutcome::Success);
+        assert!(!obfs4.from_cache && !obfs4.stale);
+        assert!(result
+            .statuses
+            .iter()
+            .any(|s| s.route == RouteKind::Cache && s.transport == "webtunnel"));
+    }
+
+    #[test]
+    fn all_failed_serves_stale_cache_labelled_with_age() {
+        let now = 2_000_000 + cache::FRESH_TTL_SECS + 3600;
+        let mut outcomes = vec![outcome("obfs4", Vec::new(), false)];
+        let mut cached = BTreeMap::new();
+        cached.insert(
+            "obfs4".to_string(),
+            cache::TransportCacheEntry {
+                updated_unix: 2_000_000,
+                lines: vec![LINE_A.to_string()],
+            },
+        );
+        let updates = merge_outcomes_with_cache(&mut outcomes, &cached, now);
+        assert!(updates.is_empty(), "failure writes nothing to the cache");
+        let result = build_parallel_result(&obfs4_selection(), outcomes);
+        assert!(result.ok);
+        assert!(result.stale && result.from_cache);
+        assert!(result.label.starts_with("STALE CACHE"), "{}", result.label);
+        assert_eq!(result.cache_age_secs, Some(cache::FRESH_TTL_SECS + 3600));
+        assert_eq!(result.source, "cache:obfs4");
     }
 
     #[test]
     fn no_cache_means_labelled_failure_stands() {
-        let failed = ParallelFetchResult::failed(vec![]);
-        let report = apply_cache_fallback(failed, None, "obfs4", 2_000_000);
-        assert!(!report.ok);
-        assert!(report.label.starts_with("FAILED"));
-        assert!(report.lines.is_empty());
+        let mut outcomes = vec![outcome("obfs4", Vec::new(), false)];
+        let updates = merge_outcomes_with_cache(&mut outcomes, &BTreeMap::new(), 2_000_000);
+        assert!(updates.is_empty());
+        let result = build_parallel_result(&obfs4_selection(), outcomes);
+        assert!(!result.ok);
+        assert!(result.label.starts_with("FAILED"), "{}", result.label);
+        assert!(result.lines.is_empty());
+        assert_eq!(result.transports[0].outcome, SourceOutcome::Failed);
     }
 }

@@ -28,6 +28,7 @@
     type ExportFormat
   } from '$lib/ipc';
   import { t } from '$lib/i18n.svelte';
+  import { summariseNormalisation } from '$lib/normalise';
   import { shareText } from '@buildyourwebapp/tauri-plugin-sharesheet';
 
   // Persist the scan across navigation: leaving for Library and coming back would otherwise
@@ -67,6 +68,9 @@
   let sourceIpv6 = $state(false);
   let loadingSource = $state(false);
   let sourceInfo = $state<string | null>(null);
+  // D15: what normalisation will change in the pasted text (shown, never
+  // silently applied to the textarea — the backend normalises on scan).
+  const pasteDiff = $derived(summariseNormalisation(linesText));
   let loadedSource = $state<string | null>(saved?.loadedSource ?? null);
 
   // Deep-verify install prompt
@@ -274,17 +278,35 @@
       return;
     }
     try {
-      const lines = await importBridgesFile();
-      if (lines === null) return; // user cancelled
-      if (lines.length === 0) {
+      const report = await importBridgesFile();
+      if (report === null) return; // user cancelled
+      if (report.lines.length === 0) {
         error = t('scan.msg.importEmpty');
         return;
       }
-      linesText = lines.join('\n');
+      linesText = report.lines.join('\n');
       loadedSource = null;
       results = [];
       error = null;
-      sourceInfo = t('scan.msg.imported', { count: lines.length });
+      // D15: show exactly what normalisation changed during import.
+      sourceInfo = report.json
+        ? t('scan.msg.importDiffJson', { count: report.lines.length })
+        : t('scan.msg.importDiff', {
+            count: report.lines.length,
+            changed: report.changed,
+            duplicates: report.duplicates_removed,
+            skipped: report.skipped
+          }) +
+          (report.changed > 0
+            ? ' ' +
+              t('scan.msg.importDiffDetail', {
+                digits: report.digits_converted,
+                invisible: report.invisible_removed,
+                punctuation: report.punctuation_fixed,
+                prefix: report.bridge_prefix_removed,
+                whitespace: report.whitespace_fixed
+              })
+            : '');
     } catch (e) {
       error = String(e);
     }
@@ -474,6 +496,20 @@
         placeholder={t('scan.bridgePlaceholder')}
         bind:value={linesText}
         oninput={() => (loadedSource = null)}></textarea>
+      {#if pasteDiff.changed > 0 || pasteDiff.skipped > 0}
+        <p class="paste-diff">
+          {t('scan.msg.pasteDiff', {
+            changed: pasteDiff.changed,
+            total: pasteDiff.total,
+            digits: pasteDiff.digitsConverted,
+            invisible: pasteDiff.invisibleRemoved,
+            punctuation: pasteDiff.punctuationFixed,
+            prefix: pasteDiff.bridgePrefixRemoved,
+            whitespace: pasteDiff.whitespaceFixed,
+            skipped: pasteDiff.skipped
+          })}
+        </p>
+      {/if}
     </div>
 
     <div class="settings">
@@ -692,6 +728,12 @@
     color: var(--text-subtle);
     margin-left: auto;
     align-self: center;
+  }
+  .paste-diff {
+    font-size: 12px;
+    color: var(--text-subtle);
+    margin: 6px 0 0;
+    line-height: 1.5;
   }
   .safety-hint {
     font-size: 12px;

@@ -245,3 +245,18 @@ button {
 .mono {
   font-family: ui-monospace, 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
 }
+
+/* A12 discreet mode: blur bridge lines/endpoints until hover/focus so they
+   are not readable over the shoulder. Visual only — no traffic hiding. */
+html[data-discreet='true'] .endpoint,
+html[data-discreet='true'] .mono,
+html[data-discreet='true'] textarea.textarea {
+  filter: blur(5px);
+  transition: filter 0.15s ease;
+}
+html[data-discreet='true'] .endpoint:hover,
+html[data-discreet='true'] .mono:hover,
+html[data-discreet='true'] textarea.textarea:hover,
+html[data-discreet='true'] textarea.textarea:focus {
+  filter: none;
+}

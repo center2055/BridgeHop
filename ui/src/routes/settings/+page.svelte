@@ -3,6 +3,21 @@
   import { getTheme, setTheme } from '$lib/theme.svelte';
   import { getAutoUpdate, setAutoUpdate, checkForUpdate } from '$lib/update.svelte';
   import { openExternal } from '$lib/ipc';
+  import { getPrefs, setPrefs, getUsageBytes, CAPS } from '$lib/prefs.svelte';
+
+  const prefs = $derived(getPrefs());
+  const usageMb = $derived((getUsageBytes() / (1024 * 1024)).toFixed(2));
+  const statusKey = $derived(
+    prefs.lastRecheckStatus === 'ok'
+      ? 'settings.recheckStatusOk'
+      : prefs.lastRecheckStatus === 'skipped-budget'
+        ? 'settings.recheckStatusSkippedBudget'
+        : prefs.lastRecheckStatus === 'skipped-running'
+          ? 'settings.recheckStatusSkippedRunning'
+          : prefs.lastRecheckStatus === 'empty'
+            ? 'settings.recheckStatusEmpty'
+            : 'settings.recheckStatusError'
+  );
 
   let checking = $state(false);
   let checkMsg = $state<string | null>(null);
@@ -59,6 +74,75 @@
       <option value={l.code}>{l.name}</option>
     {/each}
   </select>
+</section>
+
+
+<section class="card panel">
+  <h2>{t('settings.privacy')}</h2>
+  <label class="toggle">
+    <input
+      type="checkbox"
+      checked={prefs.discreet}
+      onchange={(e) => setPrefs({ discreet: e.currentTarget.checked })} />
+    {t('settings.discreet')}
+  </label>
+  <p class="muted">{t('settings.discreetNote')}</p>
+
+  <label class="field-label" for="data-budget">{t('settings.dataBudget')}</label>
+  <input
+    id="data-budget"
+    class="input sel"
+    type="number"
+    min="0"
+    max={CAPS.budgetMbMax}
+    step="1"
+    value={prefs.dataBudgetMb}
+    onchange={(e) => setPrefs({ dataBudgetMb: Number(e.currentTarget.value) })} />
+  <p class="muted">{t('settings.dataBudgetNote')}</p>
+  {#if prefs.dataBudgetMb > 0}
+    <p class="muted">{t('settings.dataBudgetUsage', { used: usageMb, budget: prefs.dataBudgetMb })}</p>
+  {/if}
+
+  <label class="toggle">
+    <input
+      type="checkbox"
+      checked={prefs.backgroundRecheck}
+      onchange={(e) => setPrefs({ backgroundRecheck: e.currentTarget.checked })} />
+    {t('settings.backgroundRecheck')}
+  </label>
+  <p class="muted">{t('settings.backgroundRecheckNote')}</p>
+  {#if prefs.backgroundRecheck}
+    <label class="field-label" for="recheck-interval">{t('settings.recheckInterval')}</label>
+    <input
+      id="recheck-interval"
+      class="input sel"
+      type="number"
+      min={CAPS.intervalMin}
+      max={CAPS.intervalMax}
+      step="15"
+      value={prefs.recheckIntervalMin}
+      onchange={(e) => setPrefs({ recheckIntervalMin: Number(e.currentTarget.value) })} />
+    <label class="field-label" for="recheck-max">{t('settings.recheckMaxBridges')}</label>
+    <input
+      id="recheck-max"
+      class="input sel"
+      type="number"
+      min="1"
+      max={CAPS.maxBridgesMax}
+      step="1"
+      value={prefs.recheckMaxBridges}
+      onchange={(e) => setPrefs({ recheckMaxBridges: Number(e.currentTarget.value) })} />
+  {/if}
+  <p class="muted">
+    {#if prefs.lastRecheckStatus}
+      {t('settings.recheckLast', {
+        time: new Date(prefs.lastRecheckUnix * 1000).toLocaleString(),
+        status: t(statusKey)
+      })}
+    {:else}
+      {t('settings.recheckNever')}
+    {/if}
+  </p>
 </section>
 
 <section class="card panel">
@@ -121,6 +205,12 @@
     height: 16px;
     accent-color: var(--accent);
     cursor: pointer;
+  }
+  .field-label {
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    margin-top: 14px;
   }
   .check-row {
     display: flex;

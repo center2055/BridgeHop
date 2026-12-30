@@ -93,7 +93,11 @@
       "importEmpty": "No bridges found in that file.",
       "desktopImport": "Importing files is only available in the desktop app.",
       "copiedLine": "Copied bridge line to clipboard",
-      "noneToExport": "No working bridges to export."
+      "noneToExport": "No working bridges to export.",
+      "importDiff": "Imported {count} bridges. Normalisation changed {changed} line(s), removed {duplicates} duplicate(s), skipped {skipped} blank/comment line(s).",
+      "importDiffDetail": "What changed: digits converted on {digits} line(s), invisible marks/backticks removed on {invisible}, fullwidth punctuation fixed on {punctuation}, “Bridge ” prefix removed on {prefix}, whitespace fixed on {whitespace}.",
+      "importDiffJson": "Imported {count} bridges from JSON. JSON exports already contain normalised lines, so no per-line changes can be shown.",
+      "pasteDiff": "Normalisation will change {changed} of {total} line(s) when scanning (digits {digits}, invisible marks {invisible}, punctuation {punctuation}, “Bridge ” prefix {prefix}, whitespace {whitespace}); {skipped} comment line(s) will be skipped. Your text above is not modified."
     },
     "capabilityNote": "Reachable is not verified: in this build only obfs4 deep verify proves a real handshake; full Tor verification (bootstrap + data) is not included yet."
   },
@@ -145,7 +149,24 @@
     "checkNow": "Check now",
     "upToDate": "You are on the latest version.",
     "updateAvailable": "Version {version} is available.",
-    "checkFailed": "Couldn't check for updates. Try again later."
+    "checkFailed": "Couldn't check for updates. Try again later.",
+    "privacy": "Privacy & data",
+    "discreet": "Discreet mode",
+    "discreetNote": "Blurs bridge lines and endpoints on screen until you hover or focus them, so they are not readable over your shoulder. It does not hide network traffic.",
+    "dataBudget": "Monthly data budget for background re-checks (MB, 0 = off)",
+    "dataBudgetNote": "Caps estimated background re-check traffic (about 16 KB per probed bridge). Manual scans and verification you start yourself are not counted or blocked.",
+    "dataBudgetUsage": "Estimated background usage this month: {used} MB of {budget} MB.",
+    "backgroundRecheck": "Background re-check (opt-in)",
+    "backgroundRecheckNote": "While the app is open, periodically re-probes your best Library bridges one at a time. There is no system scheduler: nothing runs after you close the app. Off by default.",
+    "recheckInterval": "Re-check every (minutes, 15–1440)",
+    "recheckMaxBridges": "Bridges per re-check (1–12)",
+    "recheckLast": "Last background re-check: {time} — {status}",
+    "recheckNever": "No background re-check has run yet.",
+    "recheckStatusOk": "completed",
+    "recheckStatusSkippedBudget": "skipped (data budget reached)",
+    "recheckStatusSkippedRunning": "skipped (a scan was running)",
+    "recheckStatusEmpty": "skipped (Library is empty)",
+    "recheckStatusError": "failed"
   },
   "about": {
     "title": "About",

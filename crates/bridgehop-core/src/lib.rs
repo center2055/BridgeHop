@@ -19,6 +19,7 @@ pub mod store;
 pub mod verify;
 
 pub use error::{Error, Result};
+pub use io::{export_with_report, ExportReport};
 pub use model::{
     Bridge, Endpoint, FrontTarget, Reachability, ScanResult, Transport, Verdict, SLOW_THRESHOLD_MS,
 };

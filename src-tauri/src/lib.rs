@@ -4,6 +4,8 @@
 //! forwards streamed results as `scan-progress` / `scan-done` events.
 
 mod commands;
+#[cfg(test)]
+mod security_config;
 mod state;
 
 use state::AppState;

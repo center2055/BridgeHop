@@ -8,8 +8,14 @@
 //! 2. Lines with no usable endpoint are reported as [`Reachability::Unparsed`].
 //! 3. Everything else gets a direct TCP probe (tier T1, [`tcp`]).
 //!
-//! Tier T3 (deep pluggable-transport verification) lands in a later phase behind the
-//! `deep-verify` feature.
+//! Tier T3 (deep pluggable-transport verification, D8) runs behind the
+//! `deep-verify` feature for obfs4/snowflake/meek/webtunnel where an
+//! installed PT client announces the transport via CMETHOD discovery.
+//!
+//! D22: [`scan`] uses a fixed worker pool fed by a bounded queue, and
+//! every input yields exactly one final outcome. T1: real targets are
+//! dialed only at public addresses after DNS resolution; loopback needs
+//! the explicit internal test/simulator allowance.
 
 #[cfg(feature = "deep-verify")]
 pub mod deep;
@@ -19,11 +25,12 @@ mod tcp;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::model::{Bridge, Reachability, ScanResult, SLOW_THRESHOLD_MS};
 use crate::parse::is_placeholder_host;
+use tcp::TargetPolicy;
 
 const MIN_WORKERS: usize = 1;
 const MAX_WORKERS: usize = 64;
@@ -75,123 +82,253 @@ impl Default for ScanOptions {
     }
 }
 
+/// Capacity of the bounded job/result queues feeding the fixed worker
+/// pool (D22): proportional to the worker count, never to the input size,
+/// so a 100k-bridge list cannot materialise 100k queued tasks/futures.
+fn bounded_queue_capacity(workers: usize) -> usize {
+    workers.saturating_mul(2).max(1)
+}
+
+/// Shared, immutable-per-run scan state handed to the fixed workers.
+struct ScanContext {
+    timeout: Duration,
+    #[cfg_attr(not(feature = "deep-verify"), allow(dead_code))]
+    deep: bool,
+    max_candidates: Option<usize>,
+    stop_after: Option<usize>,
+    jitter: Duration,
+    policy: TargetPolicy,
+    successes: std::sync::atomic::AtomicUsize,
+    cancel: CancellationToken,
+}
+
 /// Scan a batch of parsed bridges, streaming each [`ScanResult`] over `progress` as it completes
-/// and returning the full set when finished.
+/// and returning the full set (in input order) when finished.
 ///
-/// Concurrency is bounded by `options.workers`; cancelling `cancel` stops further probes promptly
-/// and aborts in-flight connects. A dropped `progress` receiver is not an error — the scan still
-/// runs to completion and returns its results.
+/// D22: a fixed pool of `options.workers` worker tasks (clamped 1..=64)
+/// pulls jobs from a bounded queue — never one spawned task per bridge, so
+/// memory and task count stay flat however large the input list is.
+/// Cancelling `cancel` stops further probes promptly; queued inputs still
+/// drain through the workers and each receives a final `Cancelled`
+/// outcome. Every input produces exactly one result, including inputs
+/// skipped by the safety caps and (defensively) inputs whose worker died.
+/// A dropped `progress` receiver is not an error — the scan still runs to
+/// completion and returns its results.
+///
+/// T1: real targets are dialed only at public addresses (see
+/// [`tcp::TargetPolicy::PublicOnly`]); a bridge/front resolving to
+/// private, loopback or reserved space is reported `Unsupported`
+/// (not probed, no evidence), never dialed and never counted dead.
 pub async fn scan(
     bridges: Vec<Bridge>,
     options: ScanOptions,
     progress: mpsc::Sender<ScanResult>,
     cancel: CancellationToken,
 ) -> Vec<ScanResult> {
-    let workers = options.workers.clamp(MIN_WORKERS, MAX_WORKERS);
-    let timeout = options.timeout.clamp(MIN_TIMEOUT, MAX_TIMEOUT);
-    #[cfg_attr(not(feature = "deep-verify"), allow(unused_variables))]
-    let deep = options.deep;
-    // T11 safety caps, lifted only by explicit full-scan consent.
-    let max_candidates = if options.full_scan_consent {
-        None
-    } else {
-        options.max_candidates
-    };
-    let stop_after = if options.full_scan_consent {
-        None
-    } else {
-        options.stop_after_successes
-    };
-    let jitter = options.jitter;
-    let successes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let semaphore = Arc::new(Semaphore::new(workers));
-
-    let mut handles = Vec::with_capacity(bridges.len());
-    for (index, bridge) in bridges.into_iter().enumerate() {
-        let semaphore = Arc::clone(&semaphore);
-        let successes = Arc::clone(&successes);
-        let progress = progress.clone();
-        let cancel = cancel.clone();
-        handles.push(tokio::spawn(async move {
-            // The semaphore is never closed, so acquisition only fails if the Arc is dropped.
-            let _permit = semaphore.acquire_owned().await.ok()?;
-            let skipped =
-                |detail: &str| make_result(&bridge, "?", 0, None, Reachability::Cancelled, detail);
-            if cancel.is_cancelled() {
-                // Every input gets a final outcome (D22); a cancelled probe is
-                // Cancelled evidence-free, never "dead" (D13).
-                let result = skipped("cancelled");
-                let _ = progress.send(result.clone()).await;
-                return Some(result);
-            }
-            if max_candidates.is_some_and(|cap| index >= cap) {
-                let result = skipped(
-                    "skipped by safety cap (default 12 candidates); \
-                     enable full scan with consent to probe the whole list",
-                );
-                let _ = progress.send(result.clone()).await;
-                return Some(result);
-            }
-            if stop_after
-                .is_some_and(|limit| successes.load(std::sync::atomic::Ordering::SeqCst) >= limit)
-            {
-                let result = skipped(
-                    "stopped after enough working bridges (safety cap); \
-                     enable full scan with consent to probe the whole list",
-                );
-                let _ = progress.send(result.clone()).await;
-                return Some(result);
-            }
-            // T11 jitter: deterministic per bridge, spread over 0..=jitter.
-            if !jitter.is_zero() {
-                let seed = bridge.id.bytes().fold(0u64, |acc, b| {
-                    acc.wrapping_mul(31).wrapping_add(u64::from(b))
-                });
-                let delay = Duration::from_millis(seed % (jitter.as_millis() as u64 + 1));
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        let result = skipped("cancelled");
-                        let _ = progress.send(result.clone()).await;
-                        return Some(result);
-                    }
-                    _ = tokio::time::sleep(delay) => {}
-                }
-            }
-            #[cfg_attr(not(feature = "deep-verify"), allow(unused_mut))]
-            let mut result = probe_bridge(&bridge, timeout, &cancel).await;
-            // Tier T3: optional real pluggable-transport handshake (desktop, feature-gated).
-            // A real PT handshake needs far longer than a TCP probe: enforce the
-            // spec §7.4 floor (30 s) instead of reusing the 3 s scan timeout (D8).
-            #[cfg(feature = "deep-verify")]
-            if deep && result.is_working() {
-                let deep_timeout = timeout.max(Duration::from_secs(30));
-                let mut deep_result = deep::deep_verify(&bridge, deep_timeout, &cancel).await;
-                deep_result.detail = crate::redact::redact_text(&deep_result.detail);
-                result.deep = Some(deep_result);
-            }
-            if result.is_working() {
-                successes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-            let _ = progress.send(result.clone()).await;
-            Some(result)
-        }));
-    }
-
-    let mut results = Vec::with_capacity(handles.len());
-    for handle in handles {
-        if let Ok(Some(result)) = handle.await {
-            results.push(result);
-        }
-    }
-    results
+    scan_with_policy(bridges, options, progress, cancel, TargetPolicy::PublicOnly).await
 }
 
-/// Probe a single bridge through the tiered pipeline.
+/// [`scan`] with an explicit target policy. Internal only: the
+/// `AllowLoopback` variant exists for hermetic tests and the censor
+/// simulator (whose servers live on loopback) and must never be selected
+/// from bridge-line, DNS, or other untrusted data (T1).
+pub(crate) async fn scan_with_policy(
+    bridges: Vec<Bridge>,
+    options: ScanOptions,
+    progress: mpsc::Sender<ScanResult>,
+    cancel: CancellationToken,
+    policy: TargetPolicy,
+) -> Vec<ScanResult> {
+    let workers = options.workers.clamp(MIN_WORKERS, MAX_WORKERS);
+    let total = bridges.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    // T11 safety caps, lifted only by explicit full-scan consent.
+    let ctx = Arc::new(ScanContext {
+        timeout: options.timeout.clamp(MIN_TIMEOUT, MAX_TIMEOUT),
+        deep: options.deep,
+        max_candidates: if options.full_scan_consent {
+            None
+        } else {
+            options.max_candidates
+        },
+        stop_after: if options.full_scan_consent {
+            None
+        } else {
+            options.stop_after_successes
+        },
+        jitter: options.jitter,
+        policy,
+        successes: std::sync::atomic::AtomicUsize::new(0),
+        cancel,
+    });
+    // Identity of every input, retained so a dead worker/producer can
+    // still yield a final outcome per input instead of a vanished bridge.
+    let identities: Vec<(String, String, crate::model::Transport)> = bridges
+        .iter()
+        .map(|b| (b.id.clone(), b.raw.clone(), b.transport.clone()))
+        .collect();
+
+    let capacity = bounded_queue_capacity(workers);
+    let (job_tx, job_rx) = mpsc::channel::<(usize, Bridge)>(capacity);
+    let job_rx = Arc::new(Mutex::new(job_rx));
+    let (result_tx, mut result_rx) = mpsc::channel::<(usize, ScanResult)>(capacity);
+
+    // Fixed worker pool (D22): exactly `workers` tasks for the whole run.
+    let mut worker_handles = Vec::with_capacity(workers.min(total));
+    for _ in 0..workers.min(total) {
+        let ctx = Arc::clone(&ctx);
+        let job_rx = Arc::clone(&job_rx);
+        let result_tx = result_tx.clone();
+        worker_handles.push(tokio::spawn(async move {
+            loop {
+                // The lock is held only across the receive, so workers
+                // queue up for the next job instead of busy-polling; the
+                // bounded channel applies backpressure to the producer.
+                let job = { job_rx.lock().await.recv().await };
+                let Some((index, bridge)) = job else {
+                    break; // producer finished and queue drained
+                };
+                let result = process_job(&ctx, index, &bridge).await;
+                if result_tx.send((index, result)).await.is_err() {
+                    break; // collector gone; nothing left to report to
+                }
+            }
+        }));
+    }
+    drop(result_tx);
+    drop(job_rx);
+
+    // Producer: feeds the bounded queue, blocking when it is full rather
+    // than spawning or buffering a task per remaining bridge.
+    let producer = tokio::spawn(async move {
+        for (index, bridge) in bridges.into_iter().enumerate() {
+            if job_tx.send((index, bridge)).await.is_err() {
+                break; // every worker is gone; collector synthesises rest
+            }
+        }
+    });
+
+    // Collector: stream progress as results land, keep input order.
+    let mut slots: Vec<Option<ScanResult>> = (0..total).map(|_| None).collect();
+    let mut received = 0usize;
+    while received < total {
+        match result_rx.recv().await {
+            Some((index, result)) => {
+                let _ = progress.send(result.clone()).await;
+                if slots[index].is_none() {
+                    received += 1;
+                }
+                slots[index] = Some(result);
+            }
+            // All workers exited (panic/abort): fall through and give
+            // every missing input a final, evidence-free outcome.
+            None => break,
+        }
+    }
+    let _ = producer.await;
+    for handle in worker_handles {
+        let _ = handle.await;
+    }
+
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| {
+            slot.unwrap_or_else(|| {
+                let (bridge_id, raw, transport) = &identities[index];
+                ScanResult {
+                    bridge_id: bridge_id.clone(),
+                    raw: raw.clone(),
+                    transport: transport.clone(),
+                    probed_host: "?".to_string(),
+                    probed_port: 0,
+                    ping_ms: None,
+                    reachability: Reachability::Cancelled,
+                    detail: "scan worker stopped before probing; no evidence".to_string(),
+                    deep: None,
+                    geo: None,
+                }
+            })
+        })
+        .collect()
+}
+
+/// One worker's unit of work: apply cancellation/safety caps, probe, and
+/// optionally deep-verify. Always returns exactly one final outcome.
+async fn process_job(ctx: &ScanContext, index: usize, bridge: &Bridge) -> ScanResult {
+    let skipped = |detail: &str| make_result(bridge, "?", 0, None, Reachability::Cancelled, detail);
+    if ctx.cancel.is_cancelled() {
+        // Every input gets a final outcome (D22); a cancelled probe is
+        // Cancelled evidence-free, never "dead" (D13).
+        return skipped("cancelled");
+    }
+    if ctx.max_candidates.is_some_and(|cap| index >= cap) {
+        return skipped(
+            "skipped by safety cap (default 12 candidates); \
+             enable full scan with consent to probe the whole list",
+        );
+    }
+    if ctx
+        .stop_after
+        .is_some_and(|limit| ctx.successes.load(std::sync::atomic::Ordering::SeqCst) >= limit)
+    {
+        return skipped(
+            "stopped after enough working bridges (safety cap); \
+             enable full scan with consent to probe the whole list",
+        );
+    }
+    // T11 jitter: deterministic per bridge, spread over 0..=jitter.
+    if !ctx.jitter.is_zero() {
+        let seed = bridge.id.bytes().fold(0u64, |acc, b| {
+            acc.wrapping_mul(31).wrapping_add(u64::from(b))
+        });
+        let delay = Duration::from_millis(seed % (ctx.jitter.as_millis() as u64 + 1));
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return skipped("cancelled"),
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+    #[cfg_attr(not(feature = "deep-verify"), allow(unused_mut))]
+    let mut result = probe_bridge_with_policy(bridge, ctx.timeout, &ctx.cancel, ctx.policy).await;
+    // Tier T3: optional real pluggable-transport handshake (desktop, feature-gated).
+    // A real PT handshake needs far longer than a TCP probe: enforce the
+    // spec §7.4 floor (30 s) instead of reusing the 3 s scan timeout (D8).
+    // Deep verify inherits the T1 guard: it only runs after a public S1
+    // pass, and the PT launcher re-checks literal target addresses.
+    #[cfg(feature = "deep-verify")]
+    if ctx.deep && result.is_working() {
+        let deep_timeout = ctx.timeout.max(Duration::from_secs(30));
+        let mut deep_result = deep::deep_verify(bridge, deep_timeout, &ctx.cancel).await;
+        deep_result.detail = crate::redact::redact_text(&deep_result.detail);
+        result.deep = Some(deep_result);
+    }
+    if result.is_working() {
+        ctx.successes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    result
+}
+
+/// Probe a single bridge through the tiered pipeline. Real targets only:
+/// non-public resolved addresses are blocked, never dialed (T1).
 pub async fn probe_bridge(
     bridge: &Bridge,
     timeout: Duration,
     cancel: &CancellationToken,
+) -> ScanResult {
+    probe_bridge_with_policy(bridge, timeout, cancel, TargetPolicy::PublicOnly).await
+}
+
+/// [`probe_bridge`] with an explicit target policy (internal/test/
+/// simulator use only; see [`scan_with_policy`]).
+pub(crate) async fn probe_bridge_with_policy(
+    bridge: &Bridge,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    policy: TargetPolicy,
 ) -> ScanResult {
     // Invalid configurations and unknown transports are preserved and reported,
     // never probed (and never probed as vanilla).
@@ -219,12 +356,12 @@ pub async fn probe_bridge(
     // D24: one absolute deadline for every stage of this probe.
     let deadline = Instant::now() + timeout;
     if bridge.transport.is_fronted() || placeholder_endpoint {
-        return probe_fronted(bridge, deadline, cancel).await;
+        return probe_fronted(bridge, deadline, cancel, policy).await;
     }
 
     match &bridge.endpoint {
         None => make_result(bridge, "?", 0, None, Reachability::Unparsed, "no host:port"),
-        Some(ep) => match tcp::probe_tcp(&ep.host, ep.port, deadline, cancel).await {
+        Some(ep) => match tcp::probe_tcp(&ep.host, ep.port, deadline, cancel, policy).await {
             Ok(probe) => {
                 let ms = probe.ms;
                 let reachability = if u64::from(ms) < SLOW_THRESHOLD_MS {
@@ -247,14 +384,23 @@ pub async fn probe_bridge(
                 &ep.host,
                 ep.port,
                 None,
-                if detail == "cancelled" {
-                    Reachability::Cancelled
-                } else {
-                    Reachability::Unreachable
-                },
+                reachability_for_probe_error(&detail),
                 &detail,
             ),
         },
+    }
+}
+
+/// Map a probe error detail to its outcome: cancellation and T1 policy
+/// blocks are evidence-free (nothing was dialed), everything else is a
+/// real reachability failure.
+fn reachability_for_probe_error(detail: &str) -> Reachability {
+    if detail == "cancelled" {
+        Reachability::Cancelled
+    } else if detail.starts_with(tcp::BLOCKED_DETAIL) {
+        Reachability::Unsupported
+    } else {
+        Reachability::Unreachable
     }
 }
 
@@ -262,6 +408,7 @@ async fn probe_fronted(
     bridge: &Bridge,
     deadline: Instant,
     cancel: &CancellationToken,
+    policy: TargetPolicy,
 ) -> ScanResult {
     // D5: try every real front target (connect host + SNI), in order. Fall
     // back to the legacy single front_host for bridges deserialized from
@@ -316,6 +463,7 @@ async fn probe_fronted(
             &target.sni,
             deadline,
             cancel,
+            policy,
         )
         .await
         {
@@ -363,7 +511,9 @@ async fn probe_fronted(
                     &target.connect_host,
                     target.port,
                     None,
-                    Reachability::Unreachable,
+                    // A T1-blocked front is not evidence the bridge is
+                    // dead; remaining fronts are still tried.
+                    reachability_for_probe_error(&detail),
                     &format!(
                         "{detail} (front {}/{total}; cheap probe only, \
                          real client may still work)",
@@ -462,10 +612,12 @@ mod tests {
         let bridge = parse_bridge_line(&format!("127.0.0.1:{port} {FP}")).unwrap();
 
         let cancel = CancellationToken::new();
-        let res = probe_bridge(
+        // Loopback is dialed only under the explicit test allowance (T1).
+        let res = probe_bridge_with_policy(
             &bridge,
             Duration::from_secs(5), /* Windows CI runners are slow to refuse/close loopback */
             &cancel,
+            TargetPolicy::AllowLoopback,
         )
         .await;
 
@@ -483,10 +635,12 @@ mod tests {
 
         let bridge = parse_bridge_line(&format!("127.0.0.1:{port} {FP}")).unwrap();
         let cancel = CancellationToken::new();
-        let res = probe_bridge(
+        // Loopback is dialed only under the explicit test allowance (T1).
+        let res = probe_bridge_with_policy(
             &bridge,
             Duration::from_secs(5), /* Windows CI runners are slow to refuse/close loopback */
             &cancel,
+            TargetPolicy::AllowLoopback,
         )
         .await;
 
@@ -517,6 +671,7 @@ mod tests {
             "127.0.0.1",
             Instant::now() + Duration::from_secs(5) /* Windows CI runners are slow to refuse/close loopback */,
             &cancel,
+            TargetPolicy::AllowLoopback,
         )
         .await
         .unwrap();
@@ -545,7 +700,13 @@ mod tests {
         let cancel = CancellationToken::new();
         // Both fronts share one deadline (D24); give the pair 10 s so a
         // slow Windows refusal on front 1 cannot starve front 2.
-        let res = probe_bridge(&bridge, Duration::from_secs(10), &cancel).await;
+        let res = probe_bridge_with_policy(
+            &bridge,
+            Duration::from_secs(10),
+            &cancel,
+            TargetPolicy::AllowLoopback,
+        )
+        .await;
         assert_eq!(res.probed_port, live_port);
         assert!(res.detail.contains("front 2/2"), "{}", res.detail);
         assert!(res.detail.contains("cheap probe only"), "{}", res.detail);
@@ -560,7 +721,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
-        let results = scan(
+        let results = scan_with_policy(
             bridges,
             ScanOptions {
                 workers: 4,
@@ -570,6 +731,7 @@ mod tests {
             },
             tx,
             cancel,
+            TargetPolicy::AllowLoopback,
         )
         .await;
 
@@ -636,7 +798,7 @@ mod tests {
             })
             .collect();
         let (tx, _rx) = mpsc::channel(32);
-        let results = scan(
+        let results = scan_with_policy(
             bridges,
             ScanOptions {
                 workers: 1,
@@ -647,6 +809,7 @@ mod tests {
             },
             tx,
             CancellationToken::new(),
+            TargetPolicy::AllowLoopback,
         )
         .await;
         assert_eq!(results.iter().filter(|r| r.is_working()).count(), 2);
@@ -689,5 +852,110 @@ mod tests {
         let res = probe_bridge(&bridge, Duration::from_millis(200), &cancel).await;
         assert_eq!(res.reachability, Reachability::Unparsed);
         assert!(res.detail.contains("invalid endpoint"));
+    }
+
+    #[tokio::test]
+    async fn public_probe_blocks_loopback_and_private_targets() {
+        // T1: the public entry points never dial loopback/private space,
+        // even when something is listening there; the outcome is
+        // evidence-free Unsupported, never Reachable and never dead.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        accept_and_close(listener);
+        let cancel = CancellationToken::new();
+        for line in [
+            format!("127.0.0.1:{port} {FP}"),
+            format!("192.168.1.10:443 {FP}"),
+            format!("10.0.0.7:443 {FP}"),
+            format!("[::1]:{port} {FP}"),
+            format!("[fd00::5]:443 {FP}"),
+            format!("obfs4 172.16.0.9:443 {FP} cert=AbC iat-mode=0"),
+        ] {
+            let bridge = parse_bridge_line(&line).unwrap();
+            let res = probe_bridge(&bridge, Duration::from_secs(5), &cancel).await;
+            assert_eq!(res.reachability, Reachability::Unsupported, "{line}");
+            assert!(res.detail.contains("SSRF guard"), "{}", res.detail);
+            assert!(!res.is_working());
+            assert!(!res.reachability.is_statistical_evidence());
+        }
+        // Fronted: a front resolving to (here: literally) loopback is
+        // blocked the same way, dummy endpoint untouched.
+        let bridge = parse_bridge_line(&format!(
+            "snowflake 192.0.2.3:80 {FP} url=https://broker.example/ fronts=127.0.0.1:{port}"
+        ))
+        .unwrap();
+        let res = probe_bridge(&bridge, Duration::from_secs(5), &cancel).await;
+        assert_eq!(res.reachability, Reachability::Unsupported);
+        assert!(res.detail.contains("SSRF guard"), "{}", res.detail);
+    }
+
+    #[test]
+    fn job_queue_is_bounded_by_workers_not_inputs() {
+        // D22: queue capacity derives from the fixed worker pool only.
+        assert_eq!(bounded_queue_capacity(1), 2);
+        assert_eq!(bounded_queue_capacity(2), 4);
+        assert_eq!(bounded_queue_capacity(64), 128);
+    }
+
+    #[tokio::test]
+    async fn bounded_workers_give_every_input_one_outcome_in_order() {
+        // D22: far more inputs than workers/queue slots; each input gets
+        // exactly one final outcome, streamed and returned in input order.
+        let bridges: Vec<_> = (0..300)
+            .map(|i| parse_bridge_line(&format!("fancypt 8.8.8.8:{} {i:040X}", 9000 + i)).unwrap())
+            .collect();
+        let want_ids: Vec<String> = bridges.iter().map(|b| b.id.clone()).collect();
+        let (tx, mut rx) = mpsc::channel(512);
+        let results = scan(
+            bridges,
+            ScanOptions {
+                workers: 3,
+                jitter: Duration::ZERO,
+                full_scan_consent: true,
+                ..ScanOptions::default()
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(results.len(), 300);
+        let got_ids: Vec<String> = results.iter().map(|r| r.bridge_id.clone()).collect();
+        assert_eq!(got_ids, want_ids, "input order preserved");
+        assert!(results
+            .iter()
+            .all(|r| r.reachability == Reachability::Unsupported));
+        let mut streamed = 0usize;
+        while rx.try_recv().is_ok() {
+            streamed += 1;
+        }
+        assert_eq!(streamed, 300, "every outcome streamed exactly once");
+    }
+
+    #[tokio::test]
+    async fn cancelled_bounded_scan_still_outcomes_every_input() {
+        // D22/D13: cancellation with a full queue still yields one
+        // Cancelled (never dead) outcome per input, without probing.
+        let bridges: Vec<_> = (0..50)
+            .map(|i| parse_bridge_line(&format!("8.8.4.4:{} {FP}", 9000 + i)).unwrap())
+            .collect();
+        let (tx, _rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let results = scan(
+            bridges,
+            ScanOptions {
+                workers: 2,
+                jitter: Duration::ZERO,
+                full_scan_consent: true,
+                ..ScanOptions::default()
+            },
+            tx,
+            cancel,
+        )
+        .await;
+        assert_eq!(results.len(), 50);
+        assert!(results
+            .iter()
+            .all(|r| r.reachability == Reachability::Cancelled && !r.is_working()));
     }
 }
