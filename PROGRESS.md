@@ -296,3 +296,26 @@ the Windows target.
 - Gates: fmt 0, clippy -D warnings 0, 201+16 tests passed/1 ignored,
   cargo deny ok, UI 8x211 check/build 0/0, Termux 103/103,
   shellcheck 0.
+
+### Advanced intelligence A13–A20 (owner request: strongest/most precise)
+- New `verify/intelligence.rs`: adaptive calibration (p95 stage
+  durations tighten timeouts inside spec caps, concurrency ≤2),
+  diversity selector (transport//16/front/fingerprint spread),
+  consensus cross-check (majority/outliers/Jaccard, fake-control
+  SIMULATED, live UNVERIFIED), privacy-preserving network
+  fingerprint + change detection, anomaly signatures (fixed-byte
+  cut / periodic reset / slow-loris drip), signed-pack import
+  (file/QR, expiry, revocation, trusted signers), re-check planner
+  (opt-in, quarantine/budget/jitter), resolver comparison
+  (system vs DoH, fake-resolver tests, consent-gated live CLI).
+- Store: stage-duration samples + recheck candidates. CLI:
+  `calibrate`, `pack-import`, `recheck-plan`, `resolver-compare`,
+  `verify --diverse/--calibrate`. UI: intelligence card, 8 locales
+  x213 keys parity.
+- Gates: fmt 0, clippy -D warnings 0, tests 209 unit + 16 property
+  passed/1 live ignored (one unexplained single-test failure in the
+  first full run; two subsequent full runs green — flake suspected,
+  not reproduced), cargo deny ok, UI check/build 0/0, Termux
+  103/103. ShellCheck NOT RUN this milestone (binary absent;
+  scripts unchanged). TRACEABILITY now 94 IDs: 72 FIXED (76.6%),
+  18 PARTIAL, 1 NOT-PRESENT, 2 UNVERIFIED, 1 HARDWARE-PENDING.

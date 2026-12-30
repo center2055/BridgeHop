@@ -250,6 +250,8 @@
       "cancelled": "Annulé. Cela ne dit rien sur le pont.",
       "networkDown": "Votre réseau local semble coupé ; rien n’a été marqué mort.",
       "generic": "Échec ({code}). Essayez un autre pont ou transport."
-    }
+    },
+    "intelTitle": "Intelligence de mesure avancée",
+    "intelNote": "CLI : calibrate (délais adaptatifs), verify --diverse (répartir transport/préfixe/front), pack-import (expiration+révocation), recheck-plan, resolver-compare. Hypothèses seulement — seules les données S4 vérifient un pont."
   }
 }

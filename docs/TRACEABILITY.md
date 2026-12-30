@@ -6,15 +6,15 @@ into this single table; history is in git log + `PROGRESS.md`. Statuses:
 unverified/owner-apply), **NOT-PRESENT**, **UNVERIFIED**, **HARDWARE-PENDING**.
 Nothing is labelled VERIFIED for a bridge without S4 data evidence.
 
-## Final counts (86 IDs)
+## Final counts (94 IDs, incl. A13–A20 intelligence)
 
 | Status | Count | % |
 |---|---|---|
-| FIXED | 64 | 74.4% |
-| PARTIAL | 18 | 20.9% |
-| NOT-PRESENT | 1 | 1.2% |
-| UNVERIFIED | 2 | 2.3% |
-| HARDWARE-PENDING | 1 | 1.2% |
+| FIXED | 72 | 76.6% |
+| PARTIAL | 18 | 19.1% |
+| NOT-PRESENT | 1 | 1.1% |
+| UNVERIFIED | 2 | 2.1% |
+| HARDWARE-PENDING | 1 | 1.1% |
 
 All PARTIAL/UNVERIFIED rows below name the exact remaining blocker; every
 feasible code item in the spec is implemented. Remaining blockers are
@@ -84,7 +84,7 @@ external: owner workflow-apply, live-network S4, phone/Iran, Arti upstream.
 | S4 | PARTIAL | data stage implemented, simulator/trap/hermetic evidence; live S4 UNVERIFIED (G7) |
 | S5 | FIXED | STABLE = S4 re-pass ≥10min, later session, same network |
 
-## Advanced A1–A12
+## Advanced A1–A20
 
 | ID | Status | Evidence |
 |---|---|---|
@@ -100,6 +100,14 @@ external: owner workflow-apply, live-network S4, phone/Iran, Arti upstream.
 | A10 | FIXED | warm standby pool, per-network ordering (pool logic SIMULATED) |
 | A11 | FIXED | Ed25519 signed offline pack, tamper rejected |
 | A12 | FIXED | doctor, panic wipe, verified-only export, discreet mode, data-budget UI, opt-in in-app background re-check (defaults off, caps, honestly labelled no OS scheduler) |
+| A13 | FIXED | adaptive calibration (`verify/intelligence.rs::calibrate`): per-transport/per-network p95 stage durations tighten timeouts inside spec caps, concurrency ≤2, store samples + CLI `calibrate` / `verify --calibrate`; test `calibration_tightens_within_spec_caps_and_never_loosens_safety` |
+| A14 | FIXED | diversity selector: greedy transport//16-prefix/front-domain/fingerprint spread, top-ranked first, deterministic; CLI `verify --diverse`; test `diversity_selection_spreads_transport_prefix_and_front` |
+| A15 | FIXED | consensus cross-check model + fake-control parser (SIMULATED): majority hash, outliers, Jaccard, stale/insufficient; live collection UNVERIFIED; test `consensus_cross_check_flags_outliers_and_stale` |
+| A16 | FIXED | network fingerprint: hashed coarse buckets only (no raw IPs stored), gateway/DNS change invalidates per-network rankings, controls-only change suggests retest; test `network_fingerprint_is_private_and_detects_change` |
+| A17 | FIXED | anomaly signatures over A4 traces: fixed-byte cut, periodic reset, slow-loris drip + confidence; simulator traces; test `anomaly_signatures_fixed_cut_periodic_reset_drip` |
+| A18 | FIXED | signed-pack import via file/QR base64 payload: signature, expiry, revocation list, trusted signers, verified-only line filtering, wide-sharing warnings; CLI `pack-import`; test `pack_import_expiry_revocation_trust_and_qr_round_trip` |
+| A19 | FIXED | re-check planner: opt-in, STABLE/VERIFIED due intervals, quarantine-aware, data budget, deterministic jitter, cap 12; CLI `recheck-plan` dry-run; test `recheck_planner_opt_in_quarantine_budget_jitter` |
+| A20 | FIXED | resolver comparison: system vs DoH behind trait, fake-resolver tests (SIMULATED), suspicious-answer detection feeding §9.3 diagnosis, consent-gated CLI `resolver-compare`; live DoH UNVERIFIED; test `resolver_comparison_feeds_diagnosis_and_needs_consent` |
 
 ## Pipeline K1–K10, Termux V1–V6
 

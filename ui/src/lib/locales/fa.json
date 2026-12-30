@@ -250,6 +250,8 @@
       "cancelled": "لغو شد. این هیچ چیز دربارهٔ پل نمی‌گوید.",
       "networkDown": "شبکهٔ محلی تو قطع به نظر می‌رسد؛ هیچ پلی مرده علامت نخورد.",
       "generic": "ناموفق ({code}). پل یا transport دیگری را امتحان کن."
-    }
+    },
+    "intelTitle": "هوش اندازه‌گیری پیشرفته",
+    "intelNote": "در CLI: ‏calibrate (مهلت تطبیقی)، ‏verify --diverse (پخش transport و پیشوند و front)، ‏pack-import (انقضا و ابطال)، ‏recheck-plan و resolver-compare. فقط فرضیه است — فقط دادهٔ S4 پل را تأیید می‌کند."
   }
 }

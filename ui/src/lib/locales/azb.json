@@ -250,6 +250,8 @@
       "cancelled": "لغو اولدو. بو، کؤرپو حاقدا هئچ نه دئمیر.",
       "networkDown": "یئرلی شبکه‌نیز کسیک گؤرونور؛ هئچ نه اؤلو ایشاره‌لنمدی.",
       "generic": "اوغورسوز ({code}). باشقا کؤرپو یا transport سینایین."
-    }
+    },
+    "intelTitle": "قاباقجیل اؤلچو ذکاسی",
+    "intelNote": "CLI: ‏calibrate (اویغون واخت)، ‏verify --diverse (transport و prefix و front یاییلماسی)، ‏pack-import (واخت و لغو)، ‏recheck-plan و resolver-compare. یالنیز فرضیه‌دیر — کؤرپونو یالنیز S4 داده‌سی تأیید ائدیر."
   }
 }

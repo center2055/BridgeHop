@@ -724,6 +724,85 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Recorded stage durations for adaptive calibration (A13): parsed
+    /// from the redacted verify records on one network ('' = all).
+    /// Cancelled stages are excluded — they carry no timing evidence.
+    pub fn stage_duration_samples(
+        &self,
+        network_label: &str,
+    ) -> Result<Vec<crate::verify::intelligence::StageDurationSample>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT transport, network_label, record_json FROM verify_record \
+             WHERE representative = 1 AND (?1 = '' OR network_label = ?1) \
+             ORDER BY ts_unix DESC LIMIT 500",
+        )?;
+        let rows = stmt.query_map(params![network_label], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (transport, label, json) = row?;
+            let Ok(record) = serde_json::from_str::<crate::verify::VerifyRecord>(&json) else {
+                continue;
+            };
+            for stage in &record.stages {
+                if stage.status == crate::verify::StageStatus::Cancelled {
+                    continue;
+                }
+                out.push(crate::verify::intelligence::StageDurationSample {
+                    transport: transport.clone(),
+                    network_label: label.clone(),
+                    stage: stage.stage.clone(),
+                    duration_ms: stage.duration_ms,
+                    success: stage.status == crate::verify::StageStatus::Passed,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// STABLE-maintenance re-check candidates (A19): latest
+    /// VERIFIED/STABLE per bridge on a network, with quarantine state.
+    pub fn recheck_candidates(
+        &self,
+        network_label: &str,
+        now_unix: u64,
+    ) -> Result<Vec<crate::verify::intelligence::RecheckCandidate>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT bridge_id, transport, verdict, MAX(ts_unix) FROM verify_record \
+             WHERE verdict IN ('VERIFIED','STABLE') \
+             AND (?1 = '' OR network_label = ?1) GROUP BY bridge_id",
+        )?;
+        let rows = stmt.query_map(params![network_label], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? as u64,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (bridge_id, transport, verdict, tested_unix) = row?;
+            let state = self.quarantine_state(&bridge_id, network_label, now_unix)?;
+            out.push(crate::verify::intelligence::RecheckCandidate {
+                bridge_id,
+                transport,
+                verdict,
+                last_verified_unix: tested_unix,
+                consecutive_failures: state.consecutive_failures,
+                quarantined_until_unix: state.retry_after_unix,
+                // Directory download + 256 KiB S4 payload, rounded up.
+                estimated_bytes: 512 * 1024,
+            });
+        }
+        Ok(out)
+    }
+
     /// Per-bridge reliability leaderboard (the Library), ranked by Wilson lower
     /// bound then lowest latency. Only bridges with at least one real success
     /// are listed; the rate itself counts every eligible probe (D1). A probe

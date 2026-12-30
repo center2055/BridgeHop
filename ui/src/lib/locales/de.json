@@ -250,6 +250,8 @@
       "cancelled": "Abgebrochen. Das sagt nichts über die Bridge.",
       "networkDown": "Dein lokales Netz scheint aus; nichts wurde als tot markiert.",
       "generic": "Fehlgeschlagen ({code}). Andere Bridge oder Transport versuchen."
-    }
+    },
+    "intelTitle": "Erweiterte Mess-Intelligenz",
+    "intelNote": "CLI: calibrate (adaptive Timeouts), verify --diverse (Transport/Präfix/Front streuen), pack-import (Ablauf+Widerruf), recheck-plan, resolver-compare. Nur Hypothesen — nur S4-Daten verifizieren eine Bridge."
   }
 }

@@ -13,6 +13,7 @@ pub mod connect;
 pub mod control;
 pub mod data;
 pub mod engine;
+pub mod intelligence;
 pub mod lab;
 pub mod ranking;
 pub mod simulator;

@@ -250,6 +250,8 @@
       "cancelled": "已取消。这不能说明网桥的任何情况。",
       "networkDown": "本地网络似乎已断开；没有任何网桥被标记为失效。",
       "generic": "失败（{code}）。请尝试其他网桥或传输方式。"
-    }
+    },
+    "intelTitle": "高级测量智能",
+    "intelNote": "CLI：calibrate（自适应超时）、verify --diverse（分散传输/前缀/前置域）、pack-import（过期+吊销）、recheck-plan、resolver-compare。仅为假设——只有 S4 数据能验证网桥。"
   }
 }

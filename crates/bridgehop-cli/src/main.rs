@@ -78,6 +78,72 @@ enum Command {
     /// only, never proof and never a bridge verdict. JSON on stdout.
     /// Exit 0 = report produced, 1 = consent missing, 2 = error.
     Diagnose(DiagnoseArgs),
+    /// Adaptive calibration (A13): per-transport timeout budgets from
+    /// recorded stage durations, tightened inside the spec caps.
+    /// JSON on stdout. Exit 0 = report produced.
+    Calibrate(CalibrateArgs),
+    /// Import a signed offline pack (A18) from a JSON or QR-payload
+    /// file: signature, expiry, revocation and trusted-signer checks.
+    /// Imported lines are NOT verified on your network; re-test them.
+    /// Exit 0 = imported, 1 = rejected, 2 = error.
+    PackImport(PackImportArgs),
+    /// Scheduled re-check planner (A19): dry-run STABLE-maintenance
+    /// plan with jitter, quarantine and data budget. Opt-in (--consent);
+    /// planning only, nothing is probed. JSON on stdout.
+    RecheckPlan(RecheckPlanArgs),
+    /// Resolver comparison (A20): system DNS vs DNS-over-HTTPS for one
+    /// name, feeding §9.3 diagnosis. Needs --consent (lookups are
+    /// visible to your provider and the DoH provider). JSON on stdout.
+    ResolverCompare(ResolverCompareArgs),
+}
+
+#[derive(Args)]
+struct CalibrateArgs {
+    /// Transport token to calibrate (e.g. obfs4, webtunnel, snowflake).
+    #[arg(long, default_value = "obfs4")]
+    transport: String,
+    /// Network label to calibrate for (empty = all networks).
+    #[arg(long, default_value = "")]
+    network_label: String,
+}
+
+#[derive(Args)]
+struct PackImportArgs {
+    /// Pack file: JSON or base64(JSON) QR payload.
+    file: PathBuf,
+    /// Maximum pack age in days before it is refused as expired.
+    #[arg(long, default_value_t = 30)]
+    max_age_days: u64,
+    /// Revocation list JSON file (array of {public_key, signature_hash, reason}).
+    #[arg(long)]
+    revocations: Option<PathBuf>,
+    /// Trusted signer public key, hex (repeatable). If given, only
+    /// these signers are accepted.
+    #[arg(long = "trusted-key")]
+    trusted_keys: Vec<String>,
+}
+
+#[derive(Args)]
+struct RecheckPlanArgs {
+    /// Opt in to planning re-checks. Without it, no plan is produced.
+    #[arg(long)]
+    consent: bool,
+    /// Network label whose VERIFIED/STABLE bridges are planned.
+    #[arg(long, default_value = "")]
+    network_label: String,
+    /// Data budget for the plan, MiB.
+    #[arg(long, default_value_t = 16)]
+    budget_mib: u64,
+}
+
+#[derive(Args)]
+struct ResolverCompareArgs {
+    /// DNS name to compare resolvers on.
+    #[arg(long)]
+    name: String,
+    /// Consent to live lookups (system resolver + DoH provider).
+    #[arg(long)]
+    consent: bool,
 }
 
 #[derive(Args)]
@@ -319,6 +385,16 @@ struct VerifyArgs {
     /// S4 success (max 300, needs --profile-consent).
     #[arg(long, default_value_t = 0)]
     soak_secs: u64,
+    /// A14 diversity selection: order candidates so transport, network
+    /// prefix and front domain are spread out; one block cannot kill
+    /// the whole set. Top-ranked bridge stays first.
+    #[arg(long)]
+    diverse: bool,
+    /// A13 adaptive calibration: tighten per-transport timeouts from
+    /// recorded stage durations on this network (never beyond the
+    /// spec caps, never loosens safety caps).
+    #[arg(long)]
+    calibrate: bool,
 }
 
 #[derive(Args)]
@@ -508,6 +584,10 @@ async fn main() -> ExitCode {
         Command::ParamLab(args) => run_param_lab(*args).await,
         Command::CountryHints(args) => run_country_hints(args).await,
         Command::Diagnose(args) => run_diagnose(args).await,
+        Command::Calibrate(args) => run_calibrate(args),
+        Command::PackImport(args) => run_pack_import(args),
+        Command::RecheckPlan(args) => run_recheck_plan(args),
+        Command::ResolverCompare(args) => run_resolver_compare(args).await,
     };
     match ok {
         Ok(true) => ExitCode::SUCCESS,
@@ -515,6 +595,140 @@ async fn main() -> ExitCode {
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run_calibrate(args: CalibrateArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::intelligence::calibrate;
+    use bridgehop_core::verify::Timeouts;
+    let transport: bridgehop_core::Transport = args
+        .transport
+        .parse()
+        .unwrap_or(bridgehop_core::Transport::Vanilla);
+    let store = Store::open().map_err(io::Error::other)?;
+    let samples = store
+        .stage_duration_samples(&args.network_label)
+        .map_err(io::Error::other)?;
+    let base = Timeouts::for_transport(&transport);
+    let cal = calibrate(&samples, transport.token(), &args.network_label, &base);
+    println!(
+        "{}",
+        serde_json::json!({
+            "transport": transport.token(),
+            "network_label": args.network_label,
+            "calibration": cal,
+            "note": "timeouts only tighten inside spec caps; safety caps unchanged",
+        })
+    );
+    Ok(true)
+}
+
+fn run_pack_import(args: PackImportArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::intelligence::{decode_pack_input, import_pack, PackRevocation};
+    let text = std::fs::read_to_string(&args.file)?;
+    let pack = match decode_pack_input(&text) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("pack import rejected: {e}");
+            return Ok(false);
+        }
+    };
+    let revocations: Vec<PackRevocation> = match &args.revocations {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path)?;
+            match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("revocation list malformed: {e}");
+                    return Ok(false);
+                }
+            }
+        }
+        None => Vec::new(),
+    };
+    let trusted = (!args.trusted_keys.is_empty()).then_some(args.trusted_keys.as_slice());
+    match import_pack(&pack, unix_now(), args.max_age_days, &revocations, trusted) {
+        Ok(imported) => {
+            for w in &imported.warnings {
+                eprintln!("warning: {w}");
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&imported).unwrap_or_default()
+            );
+            Ok(true)
+        }
+        Err(e) => {
+            eprintln!("pack import rejected: {e}");
+            Ok(false)
+        }
+    }
+}
+
+fn run_recheck_plan(args: RecheckPlanArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::intelligence::plan_rechecks;
+    let store = Store::open().map_err(io::Error::other)?;
+    let candidates = store
+        .recheck_candidates(&args.network_label, unix_now())
+        .map_err(io::Error::other)?;
+    match plan_rechecks(
+        &candidates,
+        unix_now(),
+        args.budget_mib.saturating_mul(1024 * 1024),
+        args.consent,
+        unix_now() ^ (std::process::id() as u64),
+    ) {
+        Ok(plan) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "dry_run": true,
+                    "network_label": args.network_label,
+                    "planned": plan,
+                    "note": "planning only; nothing was probed",
+                })
+            );
+            Ok(true)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(false)
+        }
+    }
+}
+
+async fn run_resolver_compare(args: ResolverCompareArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::intelligence::{
+        compare_resolvers, resolve_doh, resolve_system, FakeResolver,
+    };
+    if !args.consent {
+        eprintln!(
+            "resolver comparison is opt-in: pass --consent (lookups are visible \
+             to your network provider and the DoH provider)"
+        );
+        return Ok(false);
+    }
+    // Live lookups (UNVERIFIED until field-tested), then the pure
+    // comparison + §9.3 diagnosis over their results.
+    let system = FakeResolver(resolve_system(&args.name).await);
+    let doh = FakeResolver(resolve_doh(&args.name).await);
+    match compare_resolvers(&args.name, &system, &doh, true) {
+        Ok(cmp) => {
+            let diagnosis = bridgehop_core::diagnose::diagnose(&cmp.observations);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "comparison": cmp,
+                    "diagnosis": diagnosis,
+                    "label": "HYPOTHESIS_ONLY",
+                })
+            );
+            Ok(true)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(false)
         }
     }
 }
@@ -1596,7 +1810,29 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
         },
         None => bridges,
     };
-    let candidates: Vec<_> = bridges.into_iter().take(cap).collect();
+    // A14 diversity selection (opt-in): spread transport/prefix/front
+    // so one block cannot kill the whole candidate set.
+    let candidates: Vec<_> = if args.diverse {
+        let (picked, report) = bridgehop_core::verify::intelligence::select_diverse(bridges, cap);
+        eprintln!(
+            "diversity: {} selected, {} transports, {} prefixes, {} fronts, score {}",
+            report.selected, report.transports, report.prefixes, report.front_domains, report.score
+        );
+        picked
+    } else {
+        bridges.into_iter().take(cap).collect()
+    };
+    // A13 calibration samples from store memory on this network.
+    let calibration_samples: std::sync::Arc<
+        Vec<bridgehop_core::verify::intelligence::StageDurationSample>,
+    > = std::sync::Arc::new(if args.calibrate {
+        store
+            .as_ref()
+            .and_then(|s| s.stage_duration_samples(&args.network_label).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    });
     let raw_by_id: std::collections::HashMap<String, String> = candidates
         .iter()
         .map(|b| (b.id.clone(), b.raw.clone()))
@@ -1631,7 +1867,26 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
     let verified = Arc::new(AtomicUsize::new(0));
     let mut join = tokio::task::JoinSet::new();
     for (i, bridge) in candidates.into_iter().enumerate() {
-        let opts = opts.clone();
+        let mut opts = opts.clone();
+        if args.calibrate {
+            // A13: per-transport calibrated timeouts, capped by spec.
+            let base = bridgehop_core::verify::Timeouts::for_transport(&bridge.transport);
+            let cal = bridgehop_core::verify::intelligence::calibrate(
+                &calibration_samples,
+                bridge.transport.token(),
+                &args.network_label,
+                &base,
+            );
+            eprintln!(
+                "calibration {}: basis={} samples={} bootstrap_total={}ms concurrency<={}",
+                bridge.transport.token(),
+                cal.basis,
+                cal.samples_used,
+                cal.bootstrap_total_ms,
+                cal.concurrency
+            );
+            opts.timeouts = Some(cal.timeouts());
+        }
         let cancel = cancel.clone();
         let semaphore = semaphore.clone();
         let verified = verified.clone();

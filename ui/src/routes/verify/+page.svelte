@@ -141,6 +141,11 @@
     </section>
   {/if}
 
+  <section class="card panel" aria-label={t('verify.intelTitle')}>
+    <h2>{t('verify.intelTitle')}</h2>
+    <p class="note">{t('verify.intelNote')}</p>
+  </section>
+
   <section class="card panel">
     <label class="field">
       <span>{t('verify.bridgeLines')}</span>

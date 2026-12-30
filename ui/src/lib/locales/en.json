@@ -250,6 +250,8 @@
       "cancelled": "Cancelled. This says nothing about the bridge.",
       "networkDown": "Your local network appears down; nothing was marked dead.",
       "generic": "Failed ({code}). Try another bridge or transport."
-    }
+    },
+    "intelTitle": "Advanced measurement intelligence",
+    "intelNote": "CLI: calibrate (adaptive timeouts), verify --diverse (spread transport/prefix/front), pack-import (expiry+revocation), recheck-plan, resolver-compare. Hypotheses only — only S4 data verifies a bridge."
   }
 }
