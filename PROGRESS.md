@@ -153,3 +153,26 @@ egress); phone/Termux/Iran HARDWARE-PENDING; A4/A6/A7/A8 and A9
 tor-lifecycle open. Next: parent pushes P4/P5 to PR #1, owner applies
 workflows + runs the phone field test, then a live S4 record can
 promote readiness.
+
+### Windows CI clippy fix (run 52792077173)
+
+Owner screenshot: failure was the **Clippy step**, not Test —
+`unused-mut` + `unused variable buf` at
+`crates/bridgehop-core/src/verify/control.rs:458` (`random_32` declared
+`buf` unconditionally but only used it under `cfg(unix)`), fatal under
+`-D warnings` on windows-latest. Fixed by moving the declaration inside
+the `cfg(unix)` block (no `allow()`). Same pattern found and fixed in
+CLI pack-key generation: `seed` was only mutated under `cfg(unix)` and
+the `cfg(not(unix))` arm returned early, making the write unreachable on
+Windows; restructured into cfg-gated `create_pack_seed` helpers (weak
+fallback seed for a signing key still refused). Full cfg audit of
+crates/ + src-tauri/src/: remaining `cfg(unix/windows/target_os)` sites
+use their variables on every platform. Cross-clippy for
+x86_64-pc-windows-gnu BLOCKED locally (no mingw headers for ring/
+rusqlite C build; apt install hung and was killed) — instead the two
+cfg-sensitive shapes were compiled with
+`rustc --target x86_64-pc-windows-gnu -D warnings` (metadata only): OK,
+and host: OK. Local gates after fix: fmt 0, clippy core+cli
+`-D warnings` 0, tests 111 passed / 1 live ignored, cargo deny 0,
+UI locales 8×190 parity + svelte-check 0/0, Termux 103/103.
+Windows CI green is UNVERIFIED until parent pushes and CI reruns.

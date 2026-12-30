@@ -854,6 +854,30 @@ fn run_flight_replay(args: FlightReplayArgs) -> io::Result<bool> {
     }
 }
 
+/// Generate an owner-held pack signing seed from the OS RNG and write it
+/// owner-only; the seed is never printed. Platforms without a wired-up OS
+/// RNG path must supply an existing 32-byte key file instead — a weak
+/// fallback seed for a signing key is never acceptable.
+#[cfg(unix)]
+fn create_pack_seed(key_path: &std::path::Path) -> io::Result<[u8; 32]> {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt;
+    let mut seed = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    std::fs::write(key_path, seed)?;
+    let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+    eprintln!("created new pack signing key (owner-only); back it up, never share it");
+    Ok(seed)
+}
+
+#[cfg(not(unix))]
+fn create_pack_seed(_key_path: &std::path::Path) -> io::Result<[u8; 32]> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "supply an existing 32-byte key file on this platform",
+    ))
+}
+
 fn run_pack_create(args: PackCreateArgs) -> io::Result<bool> {
     let seed: [u8; 32] = if args.key.is_file() {
         let bytes = std::fs::read(&args.key)?;
@@ -861,28 +885,7 @@ fn run_pack_create(args: PackCreateArgs) -> io::Result<bool> {
             .try_into()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "key file must be 32 bytes"))?
     } else {
-        // Generate an owner-held seed from the OS RNG; never printed.
-        let mut seed = [0u8; 32];
-        #[cfg(unix)]
-        {
-            use std::io::Read as _;
-            std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
-        }
-        #[cfg(not(unix))]
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "supply an existing 32-byte key file on this platform",
-            ));
-        }
-        std::fs::write(&args.key, seed)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&args.key, std::fs::Permissions::from_mode(0o600));
-        }
-        eprintln!("created new pack signing key (owner-only); back it up, never share it");
-        seed
+        create_pack_seed(&args.key)?
     };
     let store = Store::open().map_err(io::Error::other)?;
     let verified = store

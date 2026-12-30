@@ -455,10 +455,10 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 /// 32 random bytes from the OS where available; never a fixed nonce.
 pub fn random_32() -> [u8; 32] {
-    let mut buf = [0u8; 32];
     #[cfg(unix)]
     {
         use std::io::Read;
+        let mut buf = [0u8; 32];
         if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
             if f.read_exact(&mut buf).is_ok() {
                 return buf;
