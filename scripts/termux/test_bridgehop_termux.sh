@@ -504,7 +504,7 @@ test_happy_publish() {
   assert_not_contains "no GH_TOKEN in stdout" "$OUT" "$GH_TOKEN"
   assert_not_contains "no keystore pass in stdout" "$OUT" "$ks_pass"
   assert_not_contains "no backup pass in stderr" "$ERR" "$BACKUP_PASS"
-  local log; log="$(ls "$BH"/logs/*.log | head -n1)"
+  local log; log="$(find "$BH/logs" -name '*.log' -type f 2>/dev/null | sort | head -n1)"
   assert_not_contains "no GH_TOKEN in log" "$log" "$GH_TOKEN"
   assert_not_contains "no keystore pass in log" "$log" "$ks_pass"
   assert_not_contains "no ANDROID_KEY_PASSWORD secret used" "$FAKE/argv.log" \
@@ -669,7 +669,7 @@ test_ci_failures() {
   echo "apksigner: signer certificate mismatch" >"$FAKE/failed.log"
   run_cmd --yes --open-issue --version v1.2.16
   assert_rc "CI failure exit" 5
-  local req; req="$(ls "$BH"/fix-request-*.md 2>/dev/null | head -n1)"
+  local req; req="$(find "$BH" -maxdepth 1 -name 'fix-request-*.md' -type f 2>/dev/null | sort | head -n1)"
   if [ -n "$req" ] && [ -f "$req" ]; then ok "fix-request file written"
   else not_ok "fix-request file written"; fi
   assert_contains "issue opened from fix-request" "$FAKE/argv.log" "issue create"

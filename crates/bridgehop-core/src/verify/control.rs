@@ -343,30 +343,82 @@ pub fn parse_orconn(line: &str) -> Option<Orconn> {
     })
 }
 
+/// Extract a 40-hex relay fingerprint from a `$FP~name` / `$FP=name`
+/// token, upper-cased. Anything else is not identity evidence.
+pub fn fingerprint_of(token: &str) -> Option<String> {
+    let fp = token
+        .trim_start_matches('$')
+        .split(['~', '='])
+        .next()
+        .unwrap_or("");
+    (fp.len() == 40 && fp.chars().all(|c| c.is_ascii_hexdigit())).then(|| fp.to_ascii_uppercase())
+}
+
+/// First-hop fingerprint of one circuit-status / CIRC line body
+/// (`12 BUILT $ABC~name,$DEF~name PURPOSE=GENERAL`), if BUILT.
+fn built_first_hop(line: &str) -> Option<String> {
+    let mut parts = line.split_whitespace();
+    let _id = parts.next()?;
+    if parts.next() != Some("BUILT") {
+        return None;
+    }
+    fingerprint_of(parts.next()?.split(',').next()?)
+}
+
 /// First-hop fingerprint from GETINFO circuit-status lines: the first
 /// `$FP~name` of a BUILT circuit, if any.
 pub fn circuit_first_hop(lines: &[String]) -> Option<String> {
+    lines.iter().find_map(|line| built_first_hop(line))
+}
+
+/// All distinct first-hop fingerprints of BUILT circuits in GETINFO
+/// circuit-status lines (A1/S2L: identity is checked against every
+/// built circuit, not just whichever happens to be listed first).
+pub fn circuit_first_hops(lines: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     for line in lines {
-        // "12 BUILT $ABC~name,$DEF~name BUILD_FLAGS=... PURPOSE=GENERAL"
-        let mut parts = line.split_whitespace();
-        let _id = parts.next();
-        if parts.next() != Some("BUILT") {
-            continue;
-        }
-        if let Some(path) = parts.next() {
-            if let Some(first) = path.split(',').next() {
-                let fp = first
-                    .trim_start_matches('$')
-                    .split('~')
-                    .next()
-                    .unwrap_or("");
-                if fp.len() == 40 && fp.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Some(fp.to_ascii_uppercase());
-                }
+        if let Some(fp) = built_first_hop(line) {
+            if !out.contains(&fp) {
+                out.push(fp);
             }
         }
     }
-    None
+    out
+}
+
+/// First-hop fingerprint from a `CIRC` event line
+/// (`CIRC 12 BUILT $ABC~name,... PURPOSE=GENERAL`), if BUILT. Events
+/// are captured during bootstrap so S2L evidence survives circuits
+/// that close before the post-bootstrap circuit-status snapshot.
+pub fn circ_event_first_hop(line: &str) -> Option<String> {
+    built_first_hop(line.strip_prefix("CIRC ")?)
+}
+
+/// S2L link-identity outcome from observed first-hop fingerprints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkIdentity {
+    /// An observed first hop matches the bridge-line fingerprint.
+    Match,
+    /// First hops were observed and none matches: wrong relay.
+    Mismatch,
+    /// No fingerprint in the bridge line, or no first hop observed:
+    /// identity is unproven (never upgraded to a pass).
+    Unproven,
+}
+
+/// Pure S2L decision (A1). `expected` is the bridge-line fingerprint.
+pub fn link_identity(expected: Option<&str>, observed: &[String]) -> LinkIdentity {
+    let Some(expected) = expected.filter(|fp| !fp.is_empty()) else {
+        return LinkIdentity::Unproven;
+    };
+    if observed.is_empty() {
+        return LinkIdentity::Unproven;
+    }
+    if observed.iter().any(|fp| fp.eq_ignore_ascii_case(expected)) {
+        LinkIdentity::Match
+    } else {
+        LinkIdentity::Mismatch
+    }
 }
 
 /// T7: parse GETINFO net/listeners/socks value, e.g.
@@ -438,6 +490,11 @@ pub fn hex(bytes: &[u8]) -> String {
 pub fn unhex(s: &str) -> Result<Vec<u8>, String> {
     if s.len() % 2 != 0 {
         return Err("odd-length hex".into());
+    }
+    // Reject non-ASCII up front: byte-pair slicing of a multi-byte
+    // character would panic on a non-char-boundary (property-found).
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("bad hex".into());
     }
     (0..s.len())
         .step_by(2)
@@ -516,6 +573,51 @@ mod tests {
         let fp = "A".repeat(40);
         let lines = vec![format!("7 BUILT ${fp}~bridge,$BBBB~relay PURPOSE=GENERAL")];
         assert_eq!(circuit_first_hop(&lines).as_deref(), Some(fp.as_str()));
+    }
+
+    #[test]
+    fn link_identity_uses_all_built_circuits_and_circ_events() {
+        let bridge_fp = "A".repeat(40);
+        let other_fp = "B".repeat(40);
+        // First BUILT circuit is another relay; a later one is the
+        // bridge. Checking only the first would false-fail S2L.
+        let lines = vec![
+            format!("7 BUILT ${other_fp}~relay PURPOSE=GENERAL"),
+            format!("8 BUILT ${bridge_fp}~bridge,${other_fp}~relay PURPOSE=GENERAL"),
+            format!("9 LAUNCHED ${other_fp}~relay PURPOSE=GENERAL"),
+            format!("10 BUILT ${bridge_fp}~bridge PURPOSE=GENERAL"),
+        ];
+        let observed = circuit_first_hops(&lines);
+        assert_eq!(observed, vec![other_fp.clone(), bridge_fp.clone()]);
+        assert_eq!(
+            link_identity(Some(&bridge_fp.to_lowercase()), &observed),
+            LinkIdentity::Match
+        );
+        assert_eq!(
+            link_identity(Some(&"C".repeat(40)), &observed),
+            LinkIdentity::Mismatch
+        );
+        // No fingerprint in line / nothing observed: unproven, never pass.
+        assert_eq!(link_identity(None, &observed), LinkIdentity::Unproven);
+        assert_eq!(link_identity(Some(&bridge_fp), &[]), LinkIdentity::Unproven);
+        // CIRC events during bootstrap carry the same evidence.
+        assert_eq!(
+            circ_event_first_hop(&format!(
+                "CIRC 12 BUILT ${bridge_fp}~bridge PURPOSE=GENERAL"
+            ))
+            .as_deref(),
+            Some(bridge_fp.as_str())
+        );
+        assert_eq!(
+            circ_event_first_hop(&format!("CIRC 12 LAUNCHED ${bridge_fp}~bridge")),
+            None
+        );
+        // ORCONN target token parses to the same fingerprint form.
+        assert_eq!(
+            fingerprint_of(&format!("${bridge_fp}~bridge")).as_deref(),
+            Some(bridge_fp.as_str())
+        );
+        assert_eq!(fingerprint_of("$not-a-fingerprint~x"), None);
     }
 
     #[test]

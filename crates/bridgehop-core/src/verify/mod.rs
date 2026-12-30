@@ -16,6 +16,7 @@ pub mod engine;
 pub mod lab;
 pub mod ranking;
 pub mod simulator;
+pub mod standby;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

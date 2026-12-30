@@ -55,3 +55,53 @@ features → speed (SPEC §0).
     HTTPS may itself be blocked where hints matter most; a fetch failure
     is a hint failure, never bridge evidence. Local S4 results always
     outrank hints.
+11. **A1 link probe: S2L via isolated tor, tor-proto NOT adopted
+    (evaluated 2026-12-30).** Existing evidence: the verify engine's
+    isolated tor does the real Tor link handshake through the PT;
+    S2L checks the observed first hop against the bridge-line
+    fingerprint. This change strengthens that evidence (all BUILT
+    circuits from `circuit-status`, plus live `ORCONN CONNECTED`
+    target and `CIRC BUILT` events captured during bootstrap, so
+    identity is recorded even when bootstrap later stalls or circuits
+    close before the snapshot; no fingerprint in the line stays
+    Inconclusive/unproven, never a pass). Arti `tor-proto` (0.49.0,
+    checked 2026-12-30) could in principle do a standalone channel
+    handshake: its channel docs describe creating a TLS stream,
+    `ClientInitiatorHandshake::connect` (syntactic checks only), then
+    `UnverifiedChannel::check` (cryptographic identity checks against
+    the expected peer) and `VerifiedChannel::finish`
+    (https://arti.torproject.org/coverage/all/crates/tor-proto/src/channel.rs.html).
+    It is explicitly low-level ("you shouldn't try to manage channels
+    on your own; use tor-chanmgr"), the crate docs say most people
+    should use `arti-client` instead and that it has no timeout
+    support, and for PT bridges we would still need a PT stream
+    (tor-ptmgr/chanmgr or our own PT SOCKS + TLS plumbing) plus an
+    expected identity — which fingerprint-less lines do not carry.
+    That is the same unstable-API / binary-size / `cargo deny` cost
+    family already measured and rejected for A8 (#9); a tor-proto-only
+    dependency tree was not separately measured, so no size claim is
+    made here. Decision: keep A1 as S2L-through-isolated-tor
+    (PARTIAL: no standalone pre-bootstrap probe, no identity
+    discovery for fingerprint-less lines); revisit with A8 when
+    arti-client reaches 1.x or deny passes without new exceptions.
+12. **A10 warm standby lives in core, CLI wiring is coordinator-owned.**
+    `verify::standby` admits only prior VERIFIED/STABLE bridges,
+    orders them per network label (same-label, unlabelled,
+    other-label; STABLE before VERIFIED; recent first), dedupes by
+    id and non-fronted addr:port (T5), and keeps up to 4 (default 2)
+    managed tors warm with health checks, promotion of the first
+    ready standby on active death, sequential refill and per-bridge
+    restart backoff. Warming is a real, provider-visible network
+    action through scarce bridges, so the CLI must not enable it
+    silently: wiring needs an explicit opt-in flag, a printed
+    warning, store-backed candidate selection (verified lines for
+    the network label, quarantined ids excluded), and periodic
+    `maintain()` + forwarder-snapshot refresh in connect mode.
+    Wiring landed in CLI `connect --standby [--network-label L]
+    [--warm N]`: explicit opt-in, printed provider-visibility
+    warning, store-backed candidates ordered per network label,
+    15 s `maintain()` + forwarder-snapshot refresh. Quarantined-id
+    exclusion is not yet applied in standby selection (verified
+    lines carry no quarantine state); real-tor standby run is
+    UNVERIFIED (no bundle in this environment), pool logic is
+    unit-tested with fakes (SIMULATED).

@@ -1,0 +1,964 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 9e88ee4..152fea0 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -5,6 +5,11 @@ on:
+     branches: [main]
+   pull_request:
+ 
++# Least privilege: CI only reads the repository. No secrets are used here,
++# so pull_request runs (including forks) are safe.
++permissions:
++  contents: read
++
+ concurrency:
+   group: ci-${{ github.ref }}
+   cancel-in-progress: true
+@@ -22,11 +27,12 @@ jobs:
+         # Intel, because GitHub often has no free ARM Mac, and then the whole run fails without a test.
+         os: [ubuntu-latest, windows-latest, macos-26-intel]
+     steps:
+-      - uses: actions/checkout@v4
+-      - uses: dtolnay/rust-toolchain@stable
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+         with:
++          toolchain: stable
+           components: rustfmt, clippy
+-      - uses: Swatinem/rust-cache@v2
++      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+       - name: Format
+         run: cargo fmt --all --check
+       - name: Clippy (core + cli)
+@@ -34,17 +40,83 @@ jobs:
+       - name: Test (core + cli)
+         run: cargo test --workspace --exclude bridgehop-app
+ 
++  # The Tauri app crate (src-tauri) was previously skipped by CI entirely
++  # (spec D12). Build the front end first: the app embeds ui/build.
++  app:
++    name: App crate (clippy + test) — ubuntu
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
++        with:
++          node-version: 20
++      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
++        with:
++          toolchain: stable
++          components: clippy
++      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
++      - name: Install Linux dependencies
++        run: |
++          sudo apt-get update
++          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
++      - name: Install JS dependencies
++        run: |
++          npm ci
++          npm --prefix ui ci
++      - name: Build front end
++        run: npm --prefix ui run build
++      - name: Clippy (app)
++        run: cargo clippy -p bridgehop-app --all-targets -- -D warnings
++      - name: Test (app)
++        run: cargo test -p bridgehop-app
++
+   web:
+     name: Front end (check + build)
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@v4
+-      - uses: actions/setup-node@v4
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+         with:
+           node-version: 20
+       - name: Install
+         run: npm --prefix ui ci
++      - name: Locale parity
++        run: npm --prefix ui run check:locales
+       - name: Type check
+         run: npm --prefix ui run check
+       - name: Build
+         run: npm --prefix ui run build
++
++  # Advisories, licences, bans (incl. wildcards) and sources; policy and
++  # justified exceptions live in deny.toml (spec E2).
++  deny:
++    name: cargo-deny (advisories + licences + bans + sources)
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      # deny.toml sets [graph] all-features = true, so `check` covers the
++      # full feature set without extra CLI arguments.
++      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
++        with:
++          command: check
++
++  # Termux shell scripts: syntax, shellcheck, and their self-test suite.
++  termux:
++    name: Termux scripts (bash -n + shellcheck + tests)
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - name: Install shellcheck
++        run: |
++          sudo apt-get update
++          sudo apt-get install -y shellcheck jq
++      - name: Syntax check
++        run: |
++          for script in scripts/termux/*.sh; do
++            echo "bash -n $script"
++            bash -n "$script"
++          done
++      - name: Shellcheck
++        run: shellcheck scripts/termux/*.sh
++      - name: Termux script tests
++        run: bash scripts/termux/test_bridgehop_termux.sh
+diff --git a/.github/workflows/nightly.yml b/.github/workflows/nightly.yml
+new file mode 100644
+index 0000000..3c106c3
+--- /dev/null
++++ b/.github/workflows/nightly.yml
+@@ -0,0 +1,157 @@
++name: Nightly
++
++# Daily health check (spec §17): build/test core+CLI+UI, cargo audit, and a
++# live bridge-source fetch that must return a non-empty list. On failure a
++# separate job (the only one with issues:write) opens/updates an issue with
++# redacted logs. Bridge lines themselves are never logged or uploaded: only
++# their count is recorded.
++on:
++  schedule:
++    - cron: '17 3 * * *'
++  workflow_dispatch:
++
++permissions: {}
++
++concurrency:
++  group: nightly
++  cancel-in-progress: false
++
++env:
++  CARGO_TERM_COLOR: always
++
++jobs:
++  nightly:
++    name: Build + test + audit + sources
++    runs-on: ubuntu-latest
++    permissions:
++      contents: read
++    steps:
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
++        with:
++          node-version: 20
++      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
++        with:
++          toolchain: stable
++          components: clippy
++      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
++
++      - name: Test core + CLI
++        run: |
++          set -o pipefail
++          mkdir -p nightly-logs
++          cargo test --workspace --exclude bridgehop-app 2>&1 | tee nightly-logs/cargo-test.log
++
++      - name: Build CLI (release)
++        run: |
++          set -o pipefail
++          cargo build --release -p bridgehop-cli 2>&1 | tee nightly-logs/cargo-build.log
++
++      - name: Front end check + build
++        run: |
++          set -o pipefail
++          {
++            npm --prefix ui ci
++            npm --prefix ui run check:locales
++            npm --prefix ui run check
++            npm --prefix ui run build
++          } 2>&1 | tee nightly-logs/ui.log
++
++      # cargo-audit is installed from crates.io with --locked rather than
++      # via a third-party action, keeping every action in this repo
++      # SHA-pinned from the verified list (spec K2). Nightly cadence makes
++      # the compile time acceptable.
++      - name: cargo audit
++        run: |
++          set -o pipefail
++          cargo install cargo-audit --locked 2>&1 | tail -n 5
++          cargo audit 2>&1 | tee nightly-logs/cargo-audit.log
++
++      # Live source check: the collector mirrors must return at least one
++      # bridge line. Only the count and stderr diagnostics are kept; the
++      # bridge lines go to a file that is deleted before logs are uploaded.
++      - name: Bridge sources non-empty
++        run: |
++          set -euo pipefail
++          if ! ./target/release/bridgehop sources all > sources-lines.tmp 2> nightly-logs/sources.log; then
++            echo "::error::bridgehop sources all failed; see sources.log"
++            cat nightly-logs/sources.log
++            rm -f sources-lines.tmp
++            exit 1
++          fi
++          count=$(grep -cve '^[[:space:]]*$' sources-lines.tmp || true)
++          rm -f sources-lines.tmp
++          echo "bridgehop sources all returned $count bridge line(s)" | tee -a nightly-logs/sources.log
++          if [ "$count" -eq 0 ]; then
++            echo "::error::Bridge sources returned an empty list."
++            exit 1
++          fi
++
++      - name: Upload logs
++        if: always()
++        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
++        with:
++          name: nightly-logs
++          path: nightly-logs/
++          if-no-files-found: ignore
++          retention-days: 14
++
++  # Failure reporting is isolated in its own job so issues:write is granted
++  # nowhere else, and only in the upstream repository (never on forks).
++  report-failure:
++    name: Open issue on failure
++    needs: nightly
++    if: ${{ failure() && github.repository == 'ysa-py/BridgeHop' }}
++    runs-on: ubuntu-latest
++    permissions:
++      issues: write
++    steps:
++      - name: Download logs
++        continue-on-error: true
++        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
++        with:
++          name: nightly-logs
++          path: nightly-logs
++      - name: Create or update nightly-failure issue (redacted logs)
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
++        run: |
++          set -euo pipefail
++          # Redact anything that could identify a bridge, a user, or a
++          # credential before logs leave the runner: IPs, cert/fingerprint
++          # parameters, long hex/base64 blobs, and GitHub tokens.
++          redact() {
++            sed -E \
++              -e 's/[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?/[ip-redacted]/g' \
++              -e 's/(cert|fingerprint|iat-mode|password|token)=[^[:space:]]+/\1=[redacted]/g' \
++              -e 's/(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]+/[token-redacted]/g' \
++              -e 's/github_pat_[A-Za-z0-9_]+/[token-redacted]/g' \
++              -e 's/[0-9A-Fa-f]{40,}/[hex-redacted]/g'
++          }
++          {
++            echo "Nightly workflow failed on $(date -u +%Y-%m-%d)."
++            echo
++            echo "Run: $RUN_URL"
++            echo "Commit: $GITHUB_SHA"
++            echo
++            for log in nightly-logs/*.log; do
++              [ -f "$log" ] || continue
++              echo "### $(basename "$log") (last 60 lines, redacted)"
++              echo '```'
++              tail -n 60 "$log" | redact
++              echo '```'
++              echo
++            done
++          } > issue-body.md
++
++          title="Nightly failure"
++          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
++            --search "in:title $title" --json number,title \
++            --jq "[.[] | select(.title == \"$title\")][0].number // empty")
++          if [ -n "$existing" ]; then
++            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file issue-body.md
++            echo "Commented on existing issue #$existing"
++          else
++            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file issue-body.md
++          fi
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 8173bd5..b62119d 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -1,53 +1,154 @@
+ name: Release
+ 
++# Two entry points, one version source of truth (spec K1):
++#   * push of a v* tag          -> version is the tag without the leading v
++#   * manual workflow_dispatch  -> version is the `version` input (no v)
++# The version is never hard-coded in this file. The release is always
++# created as a DRAFT; it is published only when a manual run explicitly
++# sets publish=true. A tag push never publishes by itself.
+ on:
+   push:
+     tags: ['v*']
+   workflow_dispatch:
++    inputs:
++      version:
++        description: 'Release version, plain X.Y.Z without v (e.g. 1.2.15)'
++        required: true
++        type: string
++      publish:
++        description: 'Publish the release after all assets are uploaded (default: leave as draft)'
++        required: false
++        type: boolean
++        default: false
+ 
+-permissions:
+-  contents: write
++# Least privilege (spec K2): no permissions by default; each job opts in to
++# exactly what it needs. contents:write only on jobs that upload release
++# assets; id-token/attestations only on the finalize (attestation) job.
++# Secrets are referenced only in this workflow, never on pull_request.
++permissions: {}
++
++concurrency:
++  group: release-${{ github.ref }}
++  cancel-in-progress: false
+ 
+ env:
+   CARGO_TERM_COLOR: always
+-  # All binaries are published as assets on this draft release. Release assets are stored
+-  # separately from Actions artifacts, so they don't count against the artifact storage quota.
+-  RELEASE_TAG: v1.2.14
+ 
+ jobs:
+-  # Pre-create one draft release so the matrix jobs below all upload to the same place (and there's
+-  # no race to create it). A draft release does not create the git tag until it is published.
++  # Resolve and validate the version once; every other job consumes these
++  # outputs. versionCode = major*1000000 + minor*1000 + patch, so it is
++  # strictly increasing with the version (minor/patch are capped at 999).
++  # Pre-release/build suffixes are rejected: 1.2.15-rc1 and 1.2.15 would
++  # otherwise share a versionCode and Android would refuse the upgrade.
++  meta:
++    name: Resolve version
++    runs-on: ubuntu-latest
++    permissions: {}
++    outputs:
++      version: ${{ steps.version.outputs.version }}
++      tag: ${{ steps.version.outputs.tag }}
++      version_code: ${{ steps.version.outputs.version_code }}
++    steps:
++      - name: Derive version from tag or input
++        id: version
++        env:
++          INPUT_VERSION: ${{ inputs.version }}
++        run: |
++          set -euo pipefail
++          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
++            raw="$GITHUB_REF_NAME"
++          else
++            raw="$INPUT_VERSION"
++          fi
++          version="${raw#v}"
++          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
++            echo "::error::Invalid version '$raw': expected plain X.Y.Z (tag vX.Y.Z or input X.Y.Z), no pre-release suffix."
++            exit 1
++          fi
++          major="${version%%.*}"
++          rest="${version#*.}"
++          minor="${rest%%.*}"
++          patch="${rest#*.}"
++          if [ "$minor" -gt 999 ] || [ "$patch" -gt 999 ]; then
++            echo "::error::Invalid version '$version': minor and patch must be <= 999 so versionCode stays strictly increasing."
++            exit 1
++          fi
++          version_code=$((major * 1000000 + minor * 1000 + patch))
++          if [ "$version_code" -lt 1 ] || [ "$version_code" -gt 2100000000 ]; then
++            echo "::error::Version '$version' gives versionCode $version_code, outside Android's 1..2100000000 range."
++            exit 1
++          fi
++          {
++            echo "version=$version"
++            echo "tag=v$version"
++            echo "version_code=$version_code"
++          } >> "$GITHUB_OUTPUT"
++          echo "Release version $version (tag v$version, Android versionCode $version_code)"
++
++  # Pre-create one draft release so the build jobs below all upload to the
++  # same place (and there's no race to create it). A draft release does not
++  # create the git tag until it is published. If a release for this tag
++  # already exists and is published, fail: never overwrite a published
++  # release's assets.
+   release:
+     name: Create draft release
++    needs: meta
+     runs-on: ubuntu-latest
++    permissions:
++      contents: write
++    env:
++      RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+     steps:
+-      - uses: actions/checkout@v4
+-      - name: Ensure draft release exists
++      - name: Ensure draft release exists (and is not already published)
+         env:
+           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+         run: |
+-          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft --target main \
+-              --title "BridgeHop $RELEASE_TAG" \
+-              --notes "Automated build: desktop bundles (Windows / Linux / macOS), CLI binaries for each OS, and an Android arm64 APK (debug-signed, sideloadable)."
++          set -euo pipefail
++          if is_draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft 2>/dev/null); then
++            if [ "$is_draft" != "true" ]; then
++              echo "::error::Release $RELEASE_TAG already exists and is published; refusing to overwrite its assets. Bump the version instead."
++              exit 1
++            fi
++            echo "Draft release $RELEASE_TAG already exists; reusing it."
++          else
++            # If the tag already exists (tag push), create the draft on it;
++            # otherwise (manual dispatch) target the commit being built.
++            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" >/dev/null 2>&1; then
++              gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft \
++                --title "BridgeHop $RELEASE_TAG" \
++                --notes "Automated build: desktop bundles (Windows / Linux / macOS), CLI binaries for each OS, and a signed Android universal APK. SHA256SUMS, an SPDX SBOM and build-provenance attestations are attached by the finalize job."
++            else
++              gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
++                --title "BridgeHop $RELEASE_TAG" \
++                --notes "Automated build: desktop bundles (Windows / Linux / macOS), CLI binaries for each OS, and a signed Android universal APK. SHA256SUMS, an SPDX SBOM and build-provenance attestations are attached by the finalize job."
++            fi
+           fi
+ 
+   # Desktop bundles: Windows .exe/.msi, macOS .dmg/.app, Linux .deb/.AppImage/.rpm.
++  # Does not depend on the Android job: if Android signing secrets are
++  # missing, desktop assets still build and upload (spec K4).
+   app:
+     name: App bundle — ${{ matrix.os }}
+-    needs: release
++    needs: [meta, release]
+     runs-on: ${{ matrix.os }}
++    permissions:
++      contents: write
+     strategy:
+       fail-fast: false
+       matrix:
+         os: [ubuntu-latest, windows-latest, macos-latest]
++    env:
++      RELEASE_TAG: ${{ needs.meta.outputs.tag }}
++      BH_VERSION: ${{ needs.meta.outputs.version }}
+     steps:
+-      - uses: actions/checkout@v4
+-      - uses: actions/setup-node@v4
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+         with:
+           node-version: 20
+-      - uses: dtolnay/rust-toolchain@stable
+-      - uses: Swatinem/rust-cache@v2
++      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
++        with:
++          toolchain: stable
++      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+       - name: Install Linux dependencies
+         if: matrix.os == 'ubuntu-latest'
+         run: |
+@@ -57,13 +158,41 @@ jobs:
+         run: |
+           npm ci
+           npm --prefix ui ci
++      # Sync the runner copy's version metadata to the release version so
++      # bundle names/metadata match the tag even if the repo files lag.
++      # (Runner-only edit; nothing is committed back.)
++      - name: Sync version metadata
++        shell: bash
++        run: |
++          set -euo pipefail
++          awk -v v="$BH_VERSION" '!done && /"version"[[:space:]]*:/ { sub(/"version"[[:space:]]*:[[:space:]]*"[^"]*"/, "\"version\": \"" v "\""); done=1 } { print }' \
++            src-tauri/tauri.conf.json > tauri.conf.json.tmp
++          mv tauri.conf.json.tmp src-tauri/tauri.conf.json
++          awk -v v="$BH_VERSION" '!done && /^version = "/ { sub(/"[^"]*"/, "\"" v "\""); done=1 } { print }' \
++            Cargo.toml > Cargo.toml.tmp
++          mv Cargo.toml.tmp Cargo.toml
++          grep -m1 '"version"' src-tauri/tauri.conf.json
++          grep -m1 '^version = ' Cargo.toml
++      # tauri-action uploads to the release itself, so re-check draft state
++      # immediately before it runs.
++      - name: Verify release is still a draft
++        shell: bash
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          set -euo pipefail
++          is_draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft)
++          if [ "$is_draft" != "true" ]; then
++            echo "::error::Release $RELEASE_TAG is published; refusing to overwrite its assets."
++            exit 1
++          fi
+       - name: Build and upload bundles to the draft release
+-        uses: tauri-apps/tauri-action@v0
++        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+         env:
+           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+         with:
+-          tagName: ${{ env.RELEASE_TAG }}
+-          releaseName: 'BridgeHop ${{ env.RELEASE_TAG }}'
++          tagName: ${{ needs.meta.outputs.tag }}
++          releaseName: 'BridgeHop ${{ needs.meta.outputs.tag }}'
+           releaseDraft: true
+           prerelease: false
+           projectPath: .
+@@ -75,6 +204,12 @@ jobs:
+         env:
+           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+         run: |
++          set -euo pipefail
++          is_draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft)
++          if [ "$is_draft" != "true" ]; then
++            echo "::error::Release $RELEASE_TAG is published; refusing to overwrite its assets."
++            exit 1
++          fi
+           cp target/release/bridgehop-app.exe "BridgeHop-${RELEASE_TAG}-portable-x64.exe"
+           gh release upload "$RELEASE_TAG" "BridgeHop-${RELEASE_TAG}-portable-x64.exe" \
+             --repo "$GITHUB_REPOSITORY" --clobber
+@@ -82,18 +217,34 @@ jobs:
+       # runs from a folder on machines without WebView2 installed (the app points WebView2 at the
+       # sibling WebView2Runtime folder — see src-tauri/src/lib.rs). Much larger (~180 MB) than the
+       # plain portable above; offered as a separate download for zero-dependency use.
++      # The cab is checksum-verified before use (spec K2): the expected SHA-256
++      # must be recorded in the WEBVIEW2_CAB_SHA256 repository variable; the
++      # job fails if it is unset or does not match. To bump the runtime, pick
++      # a new cab from the Fixed Version section of
++      # https://developer.microsoft.com/microsoft-edge/webview2/, update the
++      # URL below, hash the downloaded cab, and update the variable.
+       - name: Package portable with bundled WebView2 runtime
+         if: matrix.os == 'windows-latest'
+         shell: pwsh
+         env:
+           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++          WEBVIEW2_CAB_SHA256: ${{ vars.WEBVIEW2_CAB_SHA256 }}
+         run: |
+-          # Fixed-version WebView2 runtime cab (content-addressed URL, stable per version). To bump
+-          # the runtime, pick a new cab from the Fixed Version section of
+-          # https://developer.microsoft.com/microsoft-edge/webview2/ and update this URL.
++          $ErrorActionPreference = "Stop"
++          $isDraft = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG" --jq .draft
++          if ($isDraft -ne "true") { throw "Release $env:RELEASE_TAG is published; refusing to overwrite its assets." }
++          if ([string]::IsNullOrWhiteSpace($env:WEBVIEW2_CAB_SHA256)) {
++            throw "Repository variable WEBVIEW2_CAB_SHA256 is not set. Download the WebView2 fixed-version cab from Microsoft, compute its SHA-256, and set the variable before releasing; refusing to bundle an unverified download."
++          }
+           $cabUrl = "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/c00b9782-0422-4114-be27-8eec079b394d/Microsoft.WebView2.FixedVersionRuntime.150.0.4078.65.x64.cab"
+           $ProgressPreference = "SilentlyContinue"
+           Invoke-WebRequest -Uri $cabUrl -OutFile wv2.cab -UseBasicParsing -MaximumRedirection 10
++          $actual = (Get-FileHash -Algorithm SHA256 wv2.cab).Hash.ToLowerInvariant()
++          $expected = $env:WEBVIEW2_CAB_SHA256.Trim().ToLowerInvariant()
++          if ($actual -ne $expected) {
++            throw "WebView2 cab SHA-256 mismatch: downloaded $actual, expected $expected (vars.WEBVIEW2_CAB_SHA256). Refusing to bundle it."
++          }
++          Write-Host "WebView2 cab SHA-256 verified: $actual"
+           New-Item -ItemType Directory -Force -Path wv2ext | Out-Null
+           expand.exe wv2.cab -F:* wv2ext | Out-Null
+           $rt = Get-ChildItem "wv2ext\Microsoft.WebView2.FixedVersionRuntime.*.x64" -Directory | Select-Object -First 1
+@@ -105,21 +256,46 @@ jobs:
+           Compress-Archive -Path "$pkg\*" -DestinationPath "$pkg.zip" -Force
+           gh release upload "$env:RELEASE_TAG" "$pkg.zip" --repo "$env:GITHUB_REPOSITORY" --clobber
+ 
+-  # Android APK. Debug-signed, sideloadable, arm64-v8a (covers essentially all real phones).
++  # Android APK: release-signed universal (arm64-v8a + armeabi-v7a) APK.
++  # There is NO debug-signed fallback (spec K4): if the signing secrets are
++  # missing this job fails, naming the missing secret, while the desktop
++  # and CLI jobs above/below still run. The keystore lives only in
++  # $RUNNER_TEMP, owner-only, and is deleted in an always() step (K3).
+   android:
+     name: Android APK
+-    needs: release
++    needs: [meta, release]
+     runs-on: ubuntu-latest
+-    # When the signing secrets are present we build a small, signed release APK; otherwise we fall
+-    # back to a debug-signed APK so the workflow still produces something installable.
++    permissions:
++      contents: write
+     env:
++      RELEASE_TAG: ${{ needs.meta.outputs.tag }}
++      BH_VERSION_NAME: ${{ needs.meta.outputs.version }}
++      BH_VERSION_CODE: ${{ needs.meta.outputs.version_code }}
+       HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
++      HAS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
++      HAS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
++      EXPECTED_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+     steps:
+-      - uses: actions/checkout@v4
++      - name: Require Android signing configuration
++        run: |
++          set -euo pipefail
++          missing=""
++          [ "$HAS_KEYSTORE" = "true" ] || missing="$missing ANDROID_KEYSTORE_BASE64"
++          [ "$HAS_KEY_ALIAS" = "true" ] || missing="$missing ANDROID_KEY_ALIAS"
++          [ "$HAS_KEYSTORE_PASSWORD" = "true" ] || missing="$missing ANDROID_KEYSTORE_PASSWORD"
++          if [ -n "$missing" ]; then
++            echo "::error::Missing required secret(s):$missing. The Android release APK cannot be built without the release keystore; there is no debug-signed fallback. Desktop/CLI jobs are unaffected."
++            exit 1
++          fi
++          if [ -z "$EXPECTED_CERT_SHA256" ]; then
++            echo "::error::Repository variable ANDROID_CERT_SHA256 is not set. Set it to the SHA-256 fingerprint of the release signing certificate so CI can verify the APK signer (spec K5)."
++            exit 1
++          fi
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+       # Native libs can be large; reclaim unused preinstalled toolchains so the build doesn't run
+       # out of disk (keep the Android SDK and the hosted tool cache).
+       - name: Free disk space
+-        uses: jlumbroso/free-disk-space@main
++        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+         with:
+           tool-cache: false
+           android: false
+@@ -128,28 +304,38 @@ jobs:
+           large-packages: true
+           docker-images: true
+           swap-storage: true
+-      - uses: actions/setup-node@v4
++      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+         with:
+           node-version: 20
+-      - uses: actions/setup-java@v4
++      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+         with:
+           distribution: temurin
+           java-version: '17'
+       - name: Setup Android SDK
+-        uses: android-actions/setup-android@v3
++        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+       - name: Setup Android NDK
+         id: ndk
+-        uses: nttld/setup-ndk@v1
++        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+         with:
+           ndk-version: r26d
+-      - uses: dtolnay/rust-toolchain@stable
++      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+         with:
++          toolchain: stable
+           targets: aarch64-linux-android,armv7-linux-androideabi
+-      - uses: Swatinem/rust-cache@v2
++      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+       - name: Install dependencies
+         run: |
+           npm ci
+           npm --prefix ui ci
++      - name: Sync version metadata
++        run: |
++          set -euo pipefail
++          awk -v v="$BH_VERSION_NAME" '!done && /"version"[[:space:]]*:/ { sub(/"version"[[:space:]]*:[[:space:]]*"[^"]*"/, "\"version\": \"" v "\""); done=1 } { print }' \
++            src-tauri/tauri.conf.json > tauri.conf.json.tmp
++          mv tauri.conf.json.tmp src-tauri/tauri.conf.json
++          awk -v v="$BH_VERSION_NAME" '!done && /^version = "/ { sub(/"[^"]*"/, "\"" v "\""); done=1 } { print }' \
++            Cargo.toml > Cargo.toml.tmp
++          mv Cargo.toml.tmp Cargo.toml
+       - name: Initialize Android project
+         run: npm run tauri -- android init
+         env:
+@@ -158,65 +344,179 @@ jobs:
+       # Regenerate the launcher icons from the app icon so the APK never ships the default logo.
+       - name: Apply app icon
+         run: npm run tauri -- icon branding/source.png
+-      # The generated app/build.gradle.kts has no release signing config; write keystore.properties
+-      # from the secrets and inject the signing config. Only runs when a keystore is configured.
++      # Decode the keystore into $RUNNER_TEMP owner-only and write
++      # keystore.properties owner-only. Secret values are never echoed.
++      # Both files are deleted by the always() cleanup step at the end.
+       - name: Configure release signing
+-        if: env.HAS_KEYSTORE == 'true'
+         env:
+           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+         run: |
+           set -euo pipefail
++          umask 077
+           ks="$RUNNER_TEMP/bridgehop-release.jks"
+           # Keep only base64-alphabet chars before decoding, so any stray whitespace/BOM/encoding
+           # artifact from how the secret was stored can't break the decode.
+           printf '%s' "$KEYSTORE_B64" | tr -cd 'A-Za-z0-9+/=' | base64 -d > "$ks"
++          chmod 600 "$ks"
++          if [ ! -s "$ks" ]; then
++            echo "::error::Decoded keystore is empty; check the ANDROID_KEYSTORE_BASE64 secret."
++            exit 1
++          fi
+           {
+             echo "storeFile=$ks"
+             echo "keyAlias=$KEY_ALIAS"
+             echo "password=$KEYSTORE_PASSWORD"
+           } > src-tauri/gen/android/keystore.properties
+-          python3 .github/scripts/patch-android-signing.py
++          chmod 600 src-tauri/gen/android/keystore.properties
++          bash .github/scripts/patch-android-signing.sh
+       # Build a single universal APK covering 64-bit and 32-bit ARM, so one file installs on
+       # essentially every real Android phone (no per-ABI downloads to juggle).
+       - name: Build signed release APK (universal arm64 + armv7)
+-        if: env.HAS_KEYSTORE == 'true'
+         run: npm run tauri -- android build --apk --target aarch64 armv7
+         env:
+           NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+-      - name: Build debug APK (no keystore configured)
+-        if: env.HAS_KEYSTORE != 'true'
+-        run: npm run tauri -- android build --apk --debug --target aarch64 armv7
+-        env:
+-          NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+-          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+-      - name: Upload APK to the draft release
+-        env:
+-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++      # Verify the exact file that will be uploaded (spec K5): exactly one
++      # signer whose SHA-256 matches vars.ANDROID_CERT_SHA256, not
++      # debuggable, expected package/version, both ABIs present, and 16 KB
++      # page alignment of native libraries.
++      - name: Verify APK signer and packaging
+         run: |
++          set -euo pipefail
+           base=src-tauri/gen/android/app/build/outputs/apk
+           apk=$(find "$base" -path '*universal*' -name '*.apk' | head -n1)
+-          [ -z "$apk" ] && apk=$(find "$base" -name '*.apk' | sort | tail -n1)
+-          echo "Found APK: $apk"
++          [ -n "$apk" ] || apk=$(find "$base" -name '*.apk' | sort | tail -n1)
++          if [ -z "$apk" ]; then
++            echo "::error::No APK found under $base"
++            exit 1
++          fi
+           cp "$apk" "bridgehop-${RELEASE_TAG}-android-universal.apk"
++          apk="bridgehop-${RELEASE_TAG}-android-universal.apk"
++          echo "Verifying $apk"
++
++          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
++          build_tools=$(ls -d "$sdk"/build-tools/*/ 2>/dev/null | sort -V | tail -n1)
++          if [ -z "$build_tools" ]; then
++            echo "::error::Android SDK build-tools not found under '$sdk'; cannot verify APK."
++            exit 1
++          fi
++          apksigner="${build_tools}apksigner"
++          aapt2="${build_tools}aapt2"
++          zipalign="${build_tools}zipalign"
++          for tool in "$apksigner" "$aapt2" "$zipalign"; do
++            if [ ! -x "$tool" ]; then
++              echo "::error::Required verification tool missing: $tool"
++              exit 1
++            fi
++          done
++
++          # --- Signer: exactly one, SHA-256 == vars.ANDROID_CERT_SHA256 ---
++          "$apksigner" verify --verbose --print-certs "$apk" | tee apksigner.txt
++          signer_count=$(grep -c 'certificate SHA-256 digest:' apksigner.txt || true)
++          if [ "$signer_count" -ne 1 ]; then
++            echo "::error::Expected exactly one APK signer, found $signer_count."
++            exit 1
++          fi
++          actual=$(sed -n 's/.*certificate SHA-256 digest: //p' apksigner.txt | head -n1 | tr -d ': ' | tr 'A-F' 'a-f')
++          expected=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ': ' | tr 'A-F' 'a-f')
++          if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
++            echo "::error::vars.ANDROID_CERT_SHA256 is not a SHA-256 fingerprint (64 hex chars, colons optional)."
++            exit 1
++          fi
++          if [ "$actual" != "$expected" ]; then
++            echo "::error::APK signer SHA-256 mismatch: APK is signed by $actual, expected $expected (vars.ANDROID_CERT_SHA256). Refusing to upload."
++            exit 1
++          fi
++          echo "Signer verified: exactly one signer, SHA-256 matches vars.ANDROID_CERT_SHA256."
++
++          # --- Package, version, debuggable ---
++          "$aapt2" dump badging "$apk" | tee badging.txt
++          grep -Fq "package: name='org.bridgehop.app'" badging.txt || {
++            echo "::error::APK package is not org.bridgehop.app"; exit 1; }
++          grep -Fq "versionCode='$BH_VERSION_CODE'" badging.txt || {
++            echo "::error::APK versionCode is not $BH_VERSION_CODE"; exit 1; }
++          grep -Fq "versionName='$BH_VERSION_NAME'" badging.txt || {
++            echo "::error::APK versionName is not $BH_VERSION_NAME"; exit 1; }
++          if grep -qi 'application-debuggable' badging.txt; then
++            echo "::error::APK is debuggable; refusing to upload a debuggable release build."
++            exit 1
++          fi
++          echo "Package org.bridgehop.app, versionName=$BH_VERSION_NAME versionCode=$BH_VERSION_CODE, not debuggable."
++
++          # --- ABIs present ---
++          listing=$(unzip -l "$apk")
++          grep -q 'lib/arm64-v8a/' <<< "$listing" || {
++            echo "::error::APK has no arm64-v8a native libraries"; exit 1; }
++          grep -q 'lib/armeabi-v7a/' <<< "$listing" || {
++            echo "::error::APK has no armeabi-v7a native libraries"; exit 1; }
++          echo "ABIs present: arm64-v8a, armeabi-v7a."
++
++          # --- 16 KB page alignment (Android 15+ devices) ---
++          if ! "$zipalign" -c -P 16 -v 4 "$apk"; then
++            echo "::error::APK native libraries are not 16 KB page-aligned (zipalign -c -P 16 -v 4 failed)."
++            exit 1
++          fi
++          echo "16 KB alignment verified."
++      - name: Upload APK to the draft release
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          set -euo pipefail
++          is_draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft)
++          if [ "$is_draft" != "true" ]; then
++            echo "::error::Release $RELEASE_TAG is published; refusing to overwrite its assets."
++            exit 1
++          fi
+           gh release upload "$RELEASE_TAG" "bridgehop-${RELEASE_TAG}-android-universal.apk" \
+             --repo "$GITHUB_REPOSITORY" --clobber
++      # Also expose the APK as a run artifact so the Termux autopilot can
++      # bind downloads to this exact run + commit SHA (spec V4), not just
++      # to a release tag.
++      - name: Upload APK as run artifact
++        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
++        with:
++          name: bridgehop-android-${{ needs.meta.outputs.tag }}
++          path: bridgehop-${{ needs.meta.outputs.tag }}-android-universal.apk
++          if-no-files-found: error
++      # Always remove signing material, even if the build/verify/upload
++      # failed. Paths are recomputed here; no secret values are printed.
++      - name: Delete signing material
++        if: always()
++        run: |
++          rm -f "$RUNNER_TEMP/bridgehop-release.jks"
++          rm -f src-tauri/gen/android/keystore.properties
++          echo "Signing material deleted."
+ 
+   # Standalone CLI binary per OS, uploaded to the draft release.
+   cli:
+     name: CLI binary — ${{ matrix.os }}
+-    needs: release
++    needs: [meta, release]
+     runs-on: ${{ matrix.os }}
++    permissions:
++      contents: write
+     strategy:
+       fail-fast: false
+       matrix:
+         os: [ubuntu-latest, windows-latest, macos-latest]
++    env:
++      RELEASE_TAG: ${{ needs.meta.outputs.tag }}
++      BH_VERSION: ${{ needs.meta.outputs.version }}
+     steps:
+-      - uses: actions/checkout@v4
+-      - uses: dtolnay/rust-toolchain@stable
+-      - uses: Swatinem/rust-cache@v2
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
++        with:
++          toolchain: stable
++      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
++      - name: Sync version metadata
++        shell: bash
++        run: |
++          set -euo pipefail
++          awk -v v="$BH_VERSION" '!done && /^version = "/ { sub(/"[^"]*"/, "\"" v "\""); done=1 } { print }' \
++            Cargo.toml > Cargo.toml.tmp
++          mv Cargo.toml.tmp Cargo.toml
++          grep -m1 '^version = ' Cargo.toml
+       - name: Build CLI (release)
+         run: cargo build --release -p bridgehop-cli
+       - name: Upload CLI to the draft release
+@@ -224,6 +524,12 @@ jobs:
+         env:
+           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+         run: |
++          set -euo pipefail
++          is_draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft)
++          if [ "$is_draft" != "true" ]; then
++            echo "::error::Release $RELEASE_TAG is published; refusing to overwrite its assets."
++            exit 1
++          fi
+           if [ "$RUNNER_OS" = "Windows" ]; then
+             cp target/release/bridgehop.exe "bridgehop-${RELEASE_TAG}-windows-x86_64.exe"
+             gh release upload "$RELEASE_TAG" "bridgehop-${RELEASE_TAG}-windows-x86_64.exe" \
+@@ -236,3 +542,98 @@ jobs:
+             gh release upload "$RELEASE_TAG" "bridgehop-${RELEASE_TAG}-${os}-${arch}" \
+               --repo "$GITHUB_REPOSITORY" --clobber
+           fi
++
++  # Finalize (spec K6): SHA256SUMS over every release asset, an SPDX SBOM of
++  # the source tree, and build-provenance attestations for the assets.
++  # Runs only when app, android and cli all succeeded, so a published
++  # release is never missing a platform. The release stays a draft unless
++  # this was a manual run with publish=true.
++  finalize:
++    name: SHA256SUMS + SBOM + attestation
++    needs: [meta, release, app, android, cli]
++    runs-on: ubuntu-latest
++    permissions:
++      contents: write
++      id-token: write
++      attestations: write
++    env:
++      RELEASE_TAG: ${{ needs.meta.outputs.tag }}
++    steps:
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - name: Generate SPDX SBOM
++        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
++        with:
++          path: .
++          format: spdx-json
++          output-file: bridgehop-sbom.spdx.json
++          upload-artifact: false
++          upload-release-assets: false
++      # SHA256SUMS covers every asset including the SBOM (SHA256SUMS itself
++      # is the only asset not listed in it).
++      - name: Download release assets and generate SHA256SUMS
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          set -euo pipefail
++          is_draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft)
++          if [ "$is_draft" != "true" ]; then
++            echo "::error::Release $RELEASE_TAG is published; refusing to modify its assets."
++            exit 1
++          fi
++          mkdir -p dist
++          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist
++          count=$(find dist -type f | wc -l)
++          if [ "$count" -eq 0 ]; then
++            echo "::error::No release assets found for $RELEASE_TAG; refusing to finalize an empty release."
++            exit 1
++          fi
++          cp bridgehop-sbom.spdx.json "dist/bridgehop-${RELEASE_TAG}-sbom.spdx.json"
++          (cd dist && sha256sum -- * | sort -k2) > SHA256SUMS
++          cat SHA256SUMS
++      - name: Upload SHA256SUMS and SBOM to the draft release
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          set -euo pipefail
++          is_draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft)
++          if [ "$is_draft" != "true" ]; then
++            echo "::error::Release $RELEASE_TAG is published; refusing to overwrite its assets."
++            exit 1
++          fi
++          gh release upload "$RELEASE_TAG" SHA256SUMS "dist/bridgehop-${RELEASE_TAG}-sbom.spdx.json" \
++            --repo "$GITHUB_REPOSITORY" --clobber
++      - name: Upload SHA256SUMS as run artifact
++        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
++        with:
++          name: bridgehop-sha256sums-${{ needs.meta.outputs.tag }}
++          path: SHA256SUMS
++          if-no-files-found: error
++      - name: Attest build provenance
++        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
++        with:
++          subject-path: |
++            dist/*
++            SHA256SUMS
++      - name: Publish release (manual runs with publish=true only)
++        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          set -euo pipefail
++          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
++          echo "Published $RELEASE_TAG."
++      - name: Summarize
++        if: always()
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          {
++            echo "## Release $RELEASE_TAG"
++            echo
++            gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
++              --json isDraft,url --jq '"Draft: \(.isDraft) — \(.url)"' || true
++            echo
++            echo '```'
++            cat SHA256SUMS 2>/dev/null || echo "(SHA256SUMS not generated)"
++            echo '```'
++          } >> "$GITHUB_STEP_SUMMARY"

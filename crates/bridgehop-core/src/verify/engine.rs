@@ -13,8 +13,9 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 use super::control::{
-    circuit_first_hop, parse_bootstrap, parse_control_port_file, parse_orconn,
-    parse_socks_listener, ControlClient, EVENTS_CORE, EVENTS_FULL,
+    circ_event_first_hop, circuit_first_hops, fingerprint_of, link_identity, parse_bootstrap,
+    parse_control_port_file, parse_orconn, parse_socks_listener, ControlClient, LinkIdentity,
+    EVENTS_CORE, EVENTS_FULL,
 };
 use super::data::run_data_stage;
 use super::{
@@ -458,6 +459,11 @@ async fn drive_tor(
     let mut orconn_connected = false;
     let mut orconn_reason: Option<String> = None;
     let mut pt_log_seen = false;
+    // A1/S2L: first-hop fingerprints observed live (ORCONN CONNECTED
+    // target + CIRC BUILT events), so identity evidence is not lost
+    // when circuits close before the post-bootstrap snapshot, and a
+    // bootstrap stall after the link is up still records S2L.
+    let mut observed_first_hops: Vec<String> = Vec::new();
 
     if let Ok(reply) = control.getinfo("status/bootstrap-phase", io_timeout).await {
         for line in &reply.lines {
@@ -505,6 +511,27 @@ async fn drive_tor(
                     "ORCONN CONNECTED through PT before bootstrap stall",
                 ));
             }
+            // A1/S2L evidence stands too: a link to the fingerprinted
+            // bridge was established even though bootstrap stalled.
+            // Unproven (no fingerprint / nothing observed) records
+            // nothing here — the stall is the failure, not identity.
+            match link_identity(bridge.fingerprint.as_deref(), &observed_first_hops) {
+                LinkIdentity::Match => ev.record(StageRecord::new(
+                    Stage::Link,
+                    StageStatus::Passed,
+                    bootstrap_started.elapsed().as_millis() as u64,
+                    None,
+                    "ORCONN/CIRC first hop matches bridge fingerprint (before bootstrap stall)",
+                )),
+                LinkIdentity::Mismatch => ev.record(StageRecord::new(
+                    Stage::Link,
+                    StageStatus::Failed,
+                    bootstrap_started.elapsed().as_millis() as u64,
+                    Some(&FailureCode::FingerprintMismatch),
+                    "observed first hop does not match bridge fingerprint",
+                )),
+                LinkIdentity::Unproven => {}
+            }
             ev.record(StageRecord::new(
                 Stage::Bootstrap,
                 StageStatus::TimedOut,
@@ -535,9 +562,19 @@ async fn drive_tor(
                     if let Some(o) = parse_orconn(line) {
                         if o.status == "CONNECTED" {
                             orconn_connected = true;
+                            if let Some(fp) = fingerprint_of(&o.target) {
+                                if !observed_first_hops.contains(&fp) {
+                                    observed_first_hops.push(fp);
+                                }
+                            }
                         }
                         if o.reason.is_some() {
                             orconn_reason = o.reason;
+                        }
+                    }
+                    if let Some(fp) = circ_event_first_hop(line) {
+                        if !observed_first_hops.contains(&fp) {
+                            observed_first_hops.push(fp);
                         }
                     }
                     if line.starts_with("PT_LOG") || line.starts_with("PT_STATUS") {
@@ -590,47 +627,49 @@ async fn drive_tor(
         ));
     }
 
-    // S2L: first hop of a BUILT circuit must match the bridge fingerprint.
-    let mut first_hop_ok = false;
+    // S2L (A1): an observed first hop (live ORCONN/CIRC events plus
+    // the circuit-status snapshot, all BUILT circuits) must match the
+    // bridge fingerprint. No fingerprint in the line, or no first hop
+    // observed, is Inconclusive — identity unproven, never a pass.
     if let Ok(reply) = control.getinfo("circuit-status", io_timeout).await {
-        if let Some(first) = circuit_first_hop(&reply.lines) {
-            match &bridge.fingerprint {
-                Some(fp) if fp.eq_ignore_ascii_case(&first) => first_hop_ok = true,
-                Some(_) => {
-                    ev.record(StageRecord::new(
-                        Stage::Link,
-                        StageStatus::Failed,
-                        bootstrap_ms,
-                        Some(&FailureCode::FingerprintMismatch),
-                        "circuit first hop does not match bridge fingerprint",
-                    ));
-                    ev.record(StageRecord::new(
-                        Stage::Bootstrap,
-                        StageStatus::Passed,
-                        bootstrap_ms,
-                        None,
-                        "bootstrap 100% (identity mismatch recorded at S2L)",
-                    ));
-                    let _ = control.command("SIGNAL SHUTDOWN", io_timeout).await;
-                    return Ok(());
-                }
-                None => {}
+        for fp in circuit_first_hops(&reply.lines) {
+            if !observed_first_hops.contains(&fp) {
+                observed_first_hops.push(fp);
             }
         }
     }
+    let identity = link_identity(bridge.fingerprint.as_deref(), &observed_first_hops);
+    if identity == LinkIdentity::Mismatch {
+        ev.record(StageRecord::new(
+            Stage::Link,
+            StageStatus::Failed,
+            bootstrap_ms,
+            Some(&FailureCode::FingerprintMismatch),
+            "observed first hop does not match bridge fingerprint",
+        ));
+        ev.record(StageRecord::new(
+            Stage::Bootstrap,
+            StageStatus::Passed,
+            bootstrap_ms,
+            None,
+            "bootstrap 100% (identity mismatch recorded at S2L)",
+        ));
+        let _ = control.command("SIGNAL SHUTDOWN", io_timeout).await;
+        return Ok(());
+    }
     ev.record(StageRecord::new(
         Stage::Link,
-        if first_hop_ok {
+        if identity == LinkIdentity::Match {
             StageStatus::Passed
         } else {
             StageStatus::Inconclusive
         },
         bootstrap_ms,
         None,
-        if first_hop_ok {
-            "circuit first hop matches bridge fingerprint"
-        } else {
-            "no fingerprint in line or no BUILT circuit captured; identity unproven"
+        match identity {
+            LinkIdentity::Match => "observed first hop matches bridge fingerprint",
+            _ if bridge.fingerprint.is_none() => "no fingerprint in bridge line; identity unproven",
+            _ => "no ORCONN/CIRC first hop observed; identity unproven",
         },
     ));
     ev.record(StageRecord::new(

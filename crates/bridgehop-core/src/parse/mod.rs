@@ -167,8 +167,15 @@ fn normalize_line(line: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
-    let stripped = strip_bridge_prefix(trimmed).unwrap_or(trimmed).trim();
-    if stripped.is_empty() {
+    // Strip repeated torrc prefixes (`Bridge Bridge …` from a double
+    // paste) and re-check for a comment afterwards (`Bridge #…`), so
+    // normalisation is idempotent: the stored raw line always re-parses
+    // to the same bridge (property-found).
+    let mut stripped = trimmed;
+    while let Some(rest) = strip_bridge_prefix(stripped) {
+        stripped = rest.trim_start();
+    }
+    if stripped.is_empty() || stripped.starts_with('#') {
         return None;
     }
     Some(stripped.to_string())

@@ -244,7 +244,7 @@ parse_args() {
   case "$MAX_CANDIDATES" in ''|*[!0-9]*) die "$EX_USAGE" "--max-candidates must be a number" ;; esac
   if [ -n "$VERSION" ]; then
     case "$VERSION" in v*) : ;; *) VERSION="v$VERSION" ;; esac
-    printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+    grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$VERSION" \
       || die "$EX_USAGE" "version must look like vX.Y.Z (got: $VERSION)"
   fi
   if [ "$OPT_ROTATE" = 1 ] && [ "$MODE" != "autopilot" ]; then
@@ -436,7 +436,7 @@ check_latest_published_signer() {
 
 archive_old_key() { # never delete an old key: move it aside, timestamped
   [ -f "$KEYSTORE" ] || return 0
-  local dest="$KEY_DIR/archive-$(stamp)"
+  local dest; dest="$KEY_DIR/archive-$(stamp)"
   mkdir -p "$dest"; chmod 700 "$dest"
   mv "$KEYSTORE" "$dest/bridgehop-release.p12"
   [ -f "$KEY_PASS_FILE" ] && mv "$KEY_PASS_FILE" "$dest/keystore-password"
@@ -522,7 +522,7 @@ ensure_key() {
     die "$EX_KEY" "repo variable ANDROID_CERT_SHA256 already pins signer ${varcert:0:16}… but this phone has no key. Restore the backup or explicitly rotate."
   fi
   secrets="$(secret_names_present)"
-  if printf '%s\n' "$secrets" | grep -qx 'ANDROID_KEYSTORE_BASE64'; then
+  if grep -qx 'ANDROID_KEYSTORE_BASE64' <<<"$secrets"; then
     die "$EX_KEY" "signing secrets already exist in GitHub but this phone has no key. Restore the backup or explicitly rotate; refusing to overwrite the signer."
   fi
   create_key
@@ -547,9 +547,10 @@ upload_secrets() { # stdin only; confirm by listing afterwards
   register_secret "$b64"
   # Round-trip proof on the exact bytes being uploaded.
   local tmp; tmp="$(mktemp -d)"; chmod 700 "$tmp"
-  printf '%s' "$b64" | base64 -d >"$tmp/rt.p12" 2>/dev/null \
-    && cmp -s "$KEYSTORE" "$tmp/rt.p12" \
-    || { rm -rf "$tmp"; die "$EX_KEY" "keystore base64 round-trip failed; uploading nothing"; }
+  if ! { printf '%s' "$b64" | base64 -d >"$tmp/rt.p12" 2>/dev/null \
+    && cmp -s "$KEYSTORE" "$tmp/rt.p12"; }; then
+    rm -rf "$tmp"; die "$EX_KEY" "keystore base64 round-trip failed; uploading nothing"
+  fi
   rm -rf "$tmp"
   state_set upload_pending 1
   msg "secrets: uploading ANDROID_KEYSTORE_BASE64 / ANDROID_KEY_ALIAS / ANDROID_KEYSTORE_PASSWORD via stdin…"
@@ -566,7 +567,7 @@ upload_secrets() { # stdin only; confirm by listing afterwards
   local present="" name
   present="$(secret_names_present)"
   for name in $SECRET_NAMES; do
-    printf '%s\n' "$present" | grep -qx "$name" \
+    grep -qx "$name" <<<"$present" \
       || die "$EX_KEY" "secret $name not confirmed by 'gh secret list' after upload"
   done
   [ "$(variable_cert)" = "$phone" ] \
@@ -866,11 +867,13 @@ verify_apk() {
   local want_pkg="${BRIDGEHOP_PACKAGE:-$EXPECTED_PACKAGE_DEFAULT}"
   [ "$pkg" = "$want_pkg" ] \
     || { verify_fail "package '$pkg' != expected '$want_pkg'"; return 1; }
-  if printf '%s\n' "$badging" | grep -q '^application-debuggable'; then
+  if grep -q '^application-debuggable' <<<"$badging"; then
     verify_fail "APK is debuggable (application-debuggable)"; return 1
   fi
-  if aapt dump xmltree "$file" AndroidManifest.xml 2>/dev/null \
-       | grep -i 'debuggable' | grep -Eq 'true|0xffffffff'; then
+  local xmltree="" debuggable_lines=""
+  xmltree="$(aapt dump xmltree "$file" AndroidManifest.xml 2>/dev/null || true)"
+  debuggable_lines="$(grep -i 'debuggable' <<<"$xmltree" || true)"
+  if grep -Eq 'true|0xffffffff' <<<"$debuggable_lines"; then
     verify_fail "APK manifest sets android:debuggable=true"; return 1
   fi
   if [ -n "$min_vcode" ] && [ -n "$VERIFY_VCODE" ]; then
@@ -881,9 +884,9 @@ verify_apk() {
   local listing=""
   listing="$(unzip -l "$file" 2>/dev/null)" \
     || { verify_fail "APK is not a readable zip"; return 1; }
-  printf '%s\n' "$listing" | grep -Eq 'lib/arm64-v8a/[^ ]+\.so' \
+  grep -Eq 'lib/arm64-v8a/[^ ]+\.so' <<<"$listing" \
     || { verify_fail "missing arm64-v8a native libraries"; return 1; }
-  printf '%s\n' "$listing" | grep -Eq 'lib/armeabi-v7a/[^ ]+\.so' \
+  grep -Eq 'lib/armeabi-v7a/[^ ]+\.so' <<<"$listing" \
     || { verify_fail "missing armeabi-v7a native libraries"; return 1; }
   # 16 KB alignment: zipalign if present, else ELF LOAD alignment, else
   # honestly UNVERIFIED (blocks --publish unless --force).
@@ -956,7 +959,7 @@ derive_version() {
   local latest=""
   latest="$(gh_json '[.[] | select(.isDraft == false)][0].tagName // empty' \
              release list --repo "$REPO" --limit 30 --json tagName,isDraft 2>/dev/null || true)"
-  if printf '%s' "$latest" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+  if grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$latest"; then
     local rest="${latest#v}" major minor patch
     major="${rest%%.*}"; rest="${rest#*.}"; minor="${rest%%.*}"; patch="${rest#*.}"
     VERSION="v$major.$minor.$((patch + 1))"
@@ -977,7 +980,7 @@ default_ref_and_sha() { # sets BUILD_REF BUILD_SHA
     || die "$EX_CI" "could not read default branch of $REPO"
   BUILD_SHA="$(gh api "repos/$REPO/commits/$BUILD_REF" --jq '.sha')" \
     || die "$EX_CI" "could not resolve HEAD of $BUILD_REF"
-  printf '%s' "$BUILD_SHA" | grep -Eq '^[0-9a-f]{40}$' \
+  grep -Eq '^[0-9a-f]{40}$' <<<"$BUILD_SHA" \
     || die "$EX_CI" "unexpected commit SHA from GitHub: $BUILD_SHA"
   msg "build: $REPO@$BUILD_REF ${BUILD_SHA:0:12}… -> $VERSION"
 }
@@ -1167,7 +1170,7 @@ watch_run() { # watch_run ID — live job/step names, transient re-runs <= 2
 
 VERIFIED_APK_PATH=""
 download_and_verify() { # V4: assets bound to this run + SHA + version only
-  local run_id="$(state_get run_id)" sha="$(state_get run_sha)"
+  local run_id sha; run_id="$(state_get run_id)"; sha="$(state_get run_sha)"
   local dir="$DL_DIR/$VERSION-run$run_id" flat=""
   rm -rf "$dir"; mkdir -p "$dir"; flat="$dir/flat"; mkdir -p "$flat"
   local apk="" sums=""
@@ -1207,7 +1210,7 @@ download_and_verify() { # V4: assets bound to this run + SHA + version only
   esac
   verify_checksums "$flat" "$(basename "$apk")" \
     || die "$EX_VERIFY" "checksum verification failed for $(basename "$apk")"
-  local min_vcode="$(state_get published_version_code)"
+  local min_vcode; min_vcode="$(state_get published_version_code)"
   [ "$PUBLISHED_TAG_FOUND" = "$VERSION" ] && min_vcode=""
   verify_apk "$apk" 1 "$min_vcode" \
     || die "$EX_VERIFY" "APK verification failed; not publishing anything"
@@ -1251,9 +1254,11 @@ publish_release() {
   # All expected assets present in the draft before publishing.
   local names=""
   names="$(gh_json '.assets[].name' release view "$VERSION" --repo "$REPO" --json assets)"
-  printf '%s\n' "$names" | grep -E '\.apk$' | grep -qF "${VERSION#v}" \
+  local apk_names=""
+  apk_names="$(grep -E '\.apk$' <<<"$names" || true)"
+  grep -qF "${VERSION#v}" <<<"$apk_names" \
     || die "$EX_VERIFY" "draft $VERSION lacks a version-bound APK asset; not publishing"
-  printf '%s\n' "$names" | grep -qE '^SHA256SUMS' \
+  grep -qE '^SHA256SUMS' <<<"$names" \
     || die "$EX_VERIFY" "draft $VERSION lacks SHA256SUMS; not publishing"
   gh release edit "$VERSION" --repo "$REPO" --draft=false >/dev/null \
     || die "$EX_CI" "publishing draft $VERSION failed"
@@ -1332,7 +1337,7 @@ parse_bridge_line() {
   # Remaining tokens: fingerprint (40 hex) or key=value, nothing else.
   local tok
   for tok in $rest; do
-    if printf '%s' "$tok" | grep -Eq '^[0-9A-Fa-f]{40}$'; then continue; fi
+    if grep -Eq '^[0-9A-Fa-f]{40}$' <<<"$tok"; then continue; fi
     case "$tok" in [A-Za-z0-9_-]*=*) continue ;; *) return 1 ;; esac
   done
   return 0
@@ -1429,7 +1434,7 @@ test_one_bridge() { # test_one_bridge LINE
       curl -fsS --noproxy '*' --max-time 30 \
         --socks5-hostname "127.0.0.1:$socks" \
         https://check.torproject.org/api/ip 2>/dev/null || true)"
-    if printf '%s' "$check" | grep -Eq '"IsTor"[[:space:]]*:[[:space:]]*true'; then
+    if grep -Eq '"IsTor"[[:space:]]*:[[:space:]]*true' <<<"$check"; then
       R_BYTES="$(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
         curl -fsS --noproxy '*' --max-time 60 -o /dev/null \
           -w '%{size_download}' --socks5-hostname "127.0.0.1:$socks" \
@@ -1457,7 +1462,9 @@ bridge_preflight() {
   else
     warn "network preflight: could not reach check.torproject.org directly (local_network_down or filtered); bridge results may be unrepresentative"
   fi
-  if have ip && ip link show 2>/dev/null | grep -Eq 'tun[0-9]|wg[0-9]|ppp[0-9]'; then
+  local links=""
+  if have ip; then links="$(ip link show 2>/dev/null || true)"; fi
+  if grep -Eq 'tun[0-9]|wg[0-9]|ppp[0-9]' <<<"$links"; then
     warn "VPN/tunnel interface detected — results are tagged NOT representative of the raw ISP path"
   fi
 }
@@ -1617,8 +1624,8 @@ mode_status() {
     msg "status: $k=$(state_get "$k")"
   done
   local phone; phone="$(phone_cert)"
-  [ -n "$phone" ] && msg "status: phone key cert ${phone:0:16}…" \
-                  || msg "status: no usable phone key"
+  if [ -n "$phone" ]; then msg "status: phone key cert ${phone:0:16}…";
+  else msg "status: no usable phone key"; fi
   resolve_repo
   if have gh && gh auth status >/dev/null 2>&1; then
     msg "status: secrets present: $(secret_names_present | tr '\n' ' ')"
@@ -1629,13 +1636,13 @@ mode_status() {
 }
 mode_self_test() {
   local fails=0
-  [ "$(normalize_bridge_line '‏obfs4 1.2.3.4:۴۴۳ cert=abc')" = "obfs4 1.2.3.4:443 cert=abc" ] \
-    && msg "self-test: normalize (bidi+Persian digits) ok" \
-    || { err "self-test: normalize FAILED"; fails=1; }
-  parse_bridge_line "obfs4 1.2.3.4:443 cert=abc iat-mode=0" \
-    && [ "$B_TRANSPORT" = "obfs4" ] \
-    && msg "self-test: parse valid bridge ok" \
-    || { err "self-test: parse FAILED"; fails=1; }
+  if [ "$(normalize_bridge_line '‏obfs4 1.2.3.4:۴۴۳ cert=abc')" = "obfs4 1.2.3.4:443 cert=abc" ]; then
+    msg "self-test: normalize (bidi+Persian digits) ok"
+  else err "self-test: normalize FAILED"; fails=1; fi
+  if parse_bridge_line "obfs4 1.2.3.4:443 cert=abc iat-mode=0" \
+    && [ "$B_TRANSPORT" = "obfs4" ]; then
+    msg "self-test: parse valid bridge ok"
+  else err "self-test: parse FAILED"; fails=1; fi
   if parse_bridge_line "obfs4 1.2.3.4:99999"; then
     err "self-test: invalid port accepted"; fails=1
   else msg "self-test: invalid port rejected ok"; fi

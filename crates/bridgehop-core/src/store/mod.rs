@@ -90,6 +90,12 @@ CREATE TABLE IF NOT EXISTS verify_record (
 CREATE INDEX IF NOT EXISTS ix_verify_bridge ON verify_record(bridge_id, network_label, ts_unix);
 "#;
 
+/// Quarantine history query, prepared once by batch callers (§14).
+const QUARANTINE_SQL: &str = "SELECT verdict, ts_unix FROM verify_record \
+     WHERE bridge_id = ?1 AND network_label = ?2 \
+     AND verdict NOT IN ('CANCELLED','UNSUPPORTED','INVALID_CONFIG','UNTESTED') \
+     ORDER BY ts_unix DESC, id DESC LIMIT 50";
+
 /// Metadata describing a scan run being recorded.
 #[derive(Debug, Clone)]
 pub struct RunMeta {
@@ -515,12 +521,20 @@ impl Store {
         network_label: &str,
         now_unix: u64,
     ) -> Result<QuarantineState> {
-        let mut stmt = self.conn.prepare(
-            "SELECT verdict, ts_unix FROM verify_record \
-             WHERE bridge_id = ?1 AND network_label = ?2 \
-             AND verdict NOT IN ('CANCELLED','UNSUPPORTED','INVALID_CONFIG','UNTESTED') \
-             ORDER BY ts_unix DESC, id DESC LIMIT 50",
-        )?;
+        let mut stmt = self.conn.prepare(QUARANTINE_SQL)?;
+        Self::quarantine_state_prepared(&mut stmt, bridge_id, network_label, now_unix)
+    }
+
+    /// [`Store::quarantine_state`] on a caller-prepared statement, so
+    /// batch callers (`select_candidates`) prepare the SQL once instead
+    /// of once per bridge (§14 bench: prepare-per-bridge dominated
+    /// candidate ranking at 1k–10k entries).
+    fn quarantine_state_prepared(
+        stmt: &mut rusqlite::Statement<'_>,
+        bridge_id: &str,
+        network_label: &str,
+        now_unix: u64,
+    ) -> Result<QuarantineState> {
         let rows = stmt.query_map(params![bridge_id, network_label], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
         })?;
@@ -565,29 +579,38 @@ impl Store {
         let mut rng = Rng::new(seed);
         let mut scored: Vec<(f64, u8, crate::model::Bridge)> = Vec::new();
         let mut quarantined = Vec::new();
+        // Prepare both per-bridge queries once (§14): re-preparing the
+        // same SQL for every candidate dominated ranking cost at scale.
+        let mut quarantine_stmt = self.conn.prepare(QUARANTINE_SQL)?;
+        let mut history_stmt = self.conn.prepare(
+            "SELECT verdict, ts_unix FROM verify_record \
+             WHERE bridge_id = ?1 AND network_label = ?2 AND representative = 1 \
+             AND verdict NOT IN ('CANCELLED','UNSUPPORTED','INVALID_CONFIG','UNTESTED')",
+        )?;
         for bridge in bridges {
-            let state = self.quarantine_state(&bridge.id, network_label, now_unix)?;
+            let state = Self::quarantine_state_prepared(
+                &mut quarantine_stmt,
+                &bridge.id,
+                network_label,
+                now_unix,
+            )?;
             if state.quarantined {
                 quarantined.push((bridge, state));
                 continue;
             }
-            let mut stmt = self.conn.prepare(
-                "SELECT verdict, ts_unix FROM verify_record \
-                 WHERE bridge_id = ?1 AND network_label = ?2 AND representative = 1 \
-                 AND verdict NOT IN ('CANCELLED','UNSUPPORTED','INVALID_CONFIG','UNTESTED')",
-            )?;
-            let rows = stmt.query_map(params![bridge.id, network_label], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
-            })?;
             let mut outcomes = Vec::new();
-            for row in rows {
-                let (verdict, ts) = row?;
-                outcomes.push(Outcome {
-                    success: verdict == "VERIFIED" || verdict == "STABLE",
-                    age_hours: now_unix.saturating_sub(ts) as f64 / 3600.0,
-                });
+            {
+                let rows = history_stmt.query_map(params![bridge.id, network_label], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+                })?;
+                for row in rows {
+                    let (verdict, ts) = row?;
+                    outcomes.push(Outcome {
+                        success: verdict == "VERIFIED" || verdict == "STABLE",
+                        age_hours: now_unix.saturating_sub(ts) as f64 / 3600.0,
+                    });
+                }
             }
-            drop(stmt);
             let (alpha, beta) = beta_posterior(&outcomes);
             let score = rng.sample_beta(alpha, beta);
             scored.push((score, iran_starting_rank(bridge.transport.token()), bridge));

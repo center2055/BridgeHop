@@ -188,17 +188,11 @@ async fn read_cmethod(
                     if tx.is_none() {
                         continue; // keep draining after CMETHOD
                     }
-                    let result = if let Some(addr) = parse_cmethod(&line, &want) {
-                        Some(Ok(addr))
-                    } else if line.starts_with("CMETHOD-ERROR")
-                        || line.starts_with("ENV-ERROR")
-                        || line.starts_with("VERSION-ERROR")
-                    {
-                        Some(Err(line))
-                    } else if line.starts_with("CMETHODS DONE") {
-                        Some(Err(format!("PT client did not provide {want}")))
-                    } else {
-                        None
+                    let result = match classify_pt_line(&line, &want) {
+                        PtLine::Cmethod(addr) => Some(Ok(addr)),
+                        PtLine::Error => Some(Err(line)),
+                        PtLine::Done => Some(Err(format!("PT client did not provide {want}"))),
+                        PtLine::Other => None,
                     };
                     if let Some(result) = result {
                         if let Some(tx) = tx.take() {
@@ -230,6 +224,34 @@ async fn read_cmethod(
             Ok(Err(_)) => Err("PT client output reader stopped".to_string()),
             Err(_) => Err("PT client did not report a SOCKS proxy in time".to_string()),
         }
+    }
+}
+
+/// One line of PT managed-transport IPC (stdout), classified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtLine {
+    /// `CMETHOD <want> socks5|socks5h <loopback addr>`: proxy announced.
+    Cmethod(SocketAddr),
+    /// `CMETHOD-ERROR` / `ENV-ERROR` / `VERSION-ERROR`: fatal PT error.
+    Error,
+    /// `CMETHODS DONE` without our transport: PT cannot provide it.
+    Done,
+    /// Anything else (VERSION, STATUS, log noise): keep reading.
+    Other,
+}
+
+fn classify_pt_line(line: &str, want: &str) -> PtLine {
+    if let Some(addr) = parse_cmethod(line, want) {
+        PtLine::Cmethod(addr)
+    } else if line.starts_with("CMETHOD-ERROR")
+        || line.starts_with("ENV-ERROR")
+        || line.starts_with("VERSION-ERROR")
+    {
+        PtLine::Error
+    } else if line.starts_with("CMETHODS DONE") {
+        PtLine::Done
+    } else {
+        PtLine::Other
     }
 }
 
@@ -302,9 +324,21 @@ fn split_socks_args(args: &str) -> Result<(String, String), String> {
             args.len()
         ));
     }
+    // The split must satisfy both fields: head <= 255 and tail <= 255,
+    // i.e. split in [len-255, 255], on a char boundary. Backing up from
+    // 255 alone can leave a >255 tail when a multi-byte character
+    // straddles byte 255 of a near-510-byte string (property-found);
+    // if no boundary exists inside the window the args cannot be
+    // delivered intact, so error instead of emitting an oversized field.
+    let lo = args.len() - 255;
     let mut split = 255;
-    while !args.is_char_boundary(split) {
+    while split >= lo && !args.is_char_boundary(split) {
         split -= 1;
+    }
+    if split < lo {
+        return Err(
+            "PT arguments cannot split across SOCKS fields on a character boundary".to_string(),
+        );
     }
     let (head, tail) = args.split_at(split);
     Ok((head.to_string(), tail.to_string()))
@@ -426,5 +460,206 @@ mod tests {
         assert_eq!(format!("{user}{pass}"), args);
         // Too long for both fields: error, never truncation.
         assert!(split_socks_args(&"A".repeat(511)).is_err());
+        // Property-found: near-510 args whose only in-window split points
+        // fall inside a multi-byte character must error, never emit a
+        // >255-byte SOCKS field. 252 + 4-byte char + 254 = 510 bytes;
+        // the sole candidate split (255) is inside the character.
+        let args = "A".repeat(252) + "😀" + &"B".repeat(254);
+        assert_eq!(args.len(), 510);
+        assert!(split_socks_args(&args).is_err());
+    }
+
+    /// Deterministic seeded property tests (SPEC §15). Zero new
+    /// dependencies: a hand-rolled xorshift64* with a fixed seed.
+    mod property {
+        use super::*;
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                self.0 = x;
+                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next_u64() % n as u64) as usize
+            }
+            fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+                &items[self.below(items.len())]
+            }
+        }
+
+        const POOL: &[char] = &[
+            'a', 'Z', '0', ' ', ':', '=', ';', '\\', '.', '[', ']', '#', '\t', 'é', '€', '😀', 'س',
+            '\u{200f}', '\u{ff1a}',
+        ];
+
+        fn arbitrary(rng: &mut Rng, max_chars: usize) -> String {
+            let len = rng.below(max_chars + 1);
+            (0..len).map(|_| *rng.pick(POOL)).collect()
+        }
+
+        #[test]
+        fn pt_ipc_lines_never_panic_and_classify_exactly() {
+            let mut rng = Rng(0x9701_0001);
+            for _ in 0..10_000 {
+                let line = arbitrary(&mut rng, 120);
+                let _ = parse_cmethod(&line, "obfs4");
+                let _ = classify_pt_line(&line, "obfs4");
+                if let Some(addr) = parse_cmethod(&line, "obfs4") {
+                    assert!(addr.ip().is_loopback(), "non-loopback accepted: {line:?}");
+                }
+            }
+            for _ in 0..5_000 {
+                // Structured CMETHOD lines: accepted iff transport, type
+                // and loopback address are all exactly right.
+                let transport = *rng.pick(&["obfs4", "snowflake", "webtunnel", "OBFS4"]);
+                let kind = *rng.pick(&["socks5", "socks5h", "socks4", "http"]);
+                let port = rng.below(65536);
+                let (addr, loopback) = match rng.below(4) {
+                    0 => (format!("127.0.0.1:{port}"), true),
+                    1 => (format!("[::1]:{port}"), true),
+                    2 => (format!("192.168.1.{}:{port}", rng.below(256)), false),
+                    _ => (format!("8.8.8.8:{port}"), false),
+                };
+                let line = format!("CMETHOD {transport} {kind} {addr}");
+                let want_ok =
+                    transport == "obfs4" && matches!(kind, "socks5" | "socks5h") && loopback;
+                assert_eq!(parse_cmethod(&line, "obfs4").is_some(), want_ok, "{line}");
+                assert_eq!(
+                    matches!(classify_pt_line(&line, "obfs4"), PtLine::Cmethod(_)),
+                    want_ok,
+                    "{line}"
+                );
+                // Error / done / noise lines classify by prefix.
+                let err = format!(
+                    "{} {}",
+                    rng.pick(&["CMETHOD-ERROR", "ENV-ERROR", "VERSION-ERROR"]),
+                    arbitrary(&mut rng, 30)
+                );
+                assert_eq!(classify_pt_line(&err, "obfs4"), PtLine::Error, "{err:?}");
+                assert_eq!(classify_pt_line("CMETHODS DONE", "obfs4"), PtLine::Done);
+                assert_eq!(classify_pt_line("VERSION 1", "obfs4"), PtLine::Other);
+                assert_eq!(classify_pt_line("", "obfs4"), PtLine::Other);
+            }
+        }
+
+        fn unescape_pt_value(value: &str) -> String {
+            let mut out = String::new();
+            let mut chars = value.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        }
+
+        #[test]
+        fn escape_pt_value_round_trips_and_neutralises_injection() {
+            let mut rng = Rng(0x9701_0002);
+            for _ in 0..5_000 {
+                let value = arbitrary(&mut rng, 80);
+                let escaped = escape_pt_value(&value);
+                assert_eq!(unescape_pt_value(&escaped), value);
+                assert!(escaped.chars().count() <= 2 * value.chars().count());
+                // No unescaped ; or = can survive to inject an argument.
+                let mut chars = escaped.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        let _ = chars.next();
+                    } else {
+                        assert!(!matches!(ch, ';' | '='), "{escaped:?}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn split_socks_args_always_fits_or_errors() {
+            let mut rng = Rng(0x9701_0003);
+            for _ in 0..10_000 {
+                // Lengths concentrated around the 255/510 boundaries,
+                // with multi-byte characters straddling them.
+                let target = 200 + rng.below(400);
+                let mut args = String::new();
+                while args.len() < target {
+                    args.push(*rng.pick(&['A', 'é', '€', '😀', ';', '=']));
+                }
+                match split_socks_args(&args) {
+                    Ok((user, pass)) => {
+                        assert!(user.len() <= 255, "user {} B", user.len());
+                        assert!(pass.len() <= 255, "pass {} B", pass.len());
+                        if args.len() <= 255 {
+                            assert_eq!(user, args);
+                            assert_eq!(pass, "\0");
+                        } else {
+                            assert_eq!(format!("{user}{pass}"), args);
+                        }
+                    }
+                    Err(_) => {
+                        // Error is only honest when delivery is impossible:
+                        // too long, or no char boundary inside the window
+                        // that keeps both fields <= 255.
+                        let impossible = args.len() > 510
+                            || (args.len() > 255
+                                && !(args.len() - 255..=255).any(|i| args.is_char_boundary(i)));
+                        assert!(impossible, "split failed for {} B args", args.len());
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn obfs4_socks_args_properties() {
+            let mut rng = Rng(0x9701_0004);
+            for _ in 0..2_000 {
+                let cert: String = (0..rng.below(600))
+                    .map(|_| *rng.pick(&['A', 'b', '1', '+', '/', '=', ';', '\\']))
+                    .collect();
+                let iat = rng.below(3);
+                let line = format!(
+                    "obfs4 5.6.7.8:1234 A7E7616C91B2FD83005B986A816EE9365F1360F4 cert={cert} iat-mode={iat}"
+                );
+                let bridge = parse_bridge_line(&line).unwrap();
+                match obfs4_socks_args(&bridge) {
+                    Ok((user, pass)) => {
+                        assert!(!cert.is_empty());
+                        assert!(user.len() <= 255 && pass.len() <= 255);
+                        let joined = if pass == "\0" {
+                            user.clone()
+                        } else {
+                            format!("{user}{pass}")
+                        };
+                        assert_eq!(
+                            joined,
+                            format!("cert={};iat-mode={iat}", escape_pt_value(&cert))
+                        );
+                    }
+                    Err(_) => {
+                        // Only a missing cert or undeliverable length fails.
+                        let escaped_len = escape_pt_value(&cert).len();
+                        assert!(
+                            cert.is_empty() || escaped_len + "cert=;iat-mode=0".len() > 510,
+                            "cert {} B escaped",
+                            escaped_len
+                        );
+                    }
+                }
+            }
+            // Invalid iat-mode is an error, never passed through.
+            let bridge = parse_bridge_line(
+                "obfs4 5.6.7.8:1234 A7E7616C91B2FD83005B986A816EE9365F1360F4 cert=AbC iat-mode=9",
+            )
+            .unwrap();
+            assert!(obfs4_socks_args(&bridge).is_err());
+        }
     }
 }

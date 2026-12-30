@@ -6,6 +6,7 @@
 //! implementation.
 
 pub mod capability;
+pub mod diagnose;
 pub mod error;
 pub mod io;
 pub mod model;

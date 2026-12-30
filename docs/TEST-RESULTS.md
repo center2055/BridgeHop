@@ -131,3 +131,87 @@ gate pass; the Windows hardening changed test harness behaviour
 - §17 self-audit: no todo!/unimplemented!/dead controls; one reachable
   `expect` (front deadline) guarded; swallowed store errors made visible;
   remaining unwrap/allow are justified invariants (see TRACEABILITY)
+
+## §15 property tests + §14 performance bench (2026-12-30, local)
+
+Labels: VERIFIED = command output in this container; SIMULATED =
+synthetic corpus / in-memory store, no network. Nothing here is a
+live-network claim.
+
+### §15 deterministic seeded property tests (zero new dependencies)
+
+Hand-rolled xorshift64* PRNG, fixed seeds (a failure reproduces
+byte-for-byte). `crates/bridgehop-core/tests/property.rs` (16 tests,
+public API: bridge-line parser, importer/normaliser incl. Persian and
+Arabic-Indic digits + bidi/zero-width marks, JSON import, Tor control
+reply parsing) plus `#[cfg(test)]` property modules inside
+`src/scan/deep/pt.rs` (PT IPC `CMETHOD`/error-line classification,
+PT-arg escaping, SOCKS arg splitting) and `src/scan/deep/socks.rs`
+(SOCKS5 greeting/method/auth/CONNECT-reply parsing, request builders)
+— those parsers are private and `deep-verify`-gated, so they run
+under `--all-features`. Arbitrary strings, lossy-decoded arbitrary
+bytes (invalid UTF-8 boundary), mutational fuzzing from a seed
+corpus, structured round-trips and huge-input bounds; thousands of
+iterations per property, whole integration suite ~5 s in debug on
+this machine (parallel test threads).
+
+Bugs found by the properties and fixed, each with a regression case:
+
+- `verify::control::unhex` panicked slicing multi-byte characters
+  (`"€€"`) on a non-char-boundary; now rejects non-ASCII-hex up front.
+- Bridge-line normalisation was not idempotent: `Bridge Bridge …`
+  stored a raw line that re-parsed differently and `Bridge #…`
+  produced a phantom bridge; repeated torrc prefixes are stripped
+  and the comment check re-runs, so stored raw always round-trips.
+- `split_socks_args` could emit a >255-byte SOCKS password field for
+  near-510-byte PT args when a multi-byte character straddled byte
+  255; the split window now keeps both fields ≤255 bytes or errors
+  honestly instead of emitting an undeliverable field.
+
+### §14 performance bench
+
+`cargo run --release -p bridgehop-core --example bench` (shipped
+profile: opt-level=z, LTO; no criterion dependency, `std::time`
+medians over adaptive reps). Machine: Linux 7.0.0-58-generic x86_64,
+AMD EPYC 9D25 (4 CPUs visible), 8,189,768 kB RAM, rustc 1.101.0.
+Corpus is synthetic and deterministic; store is in-memory SQLite;
+no network — the 10k rows are SIMULATED/simulator-only by
+construction. Shared-CPU container, so treat totals as ±20%.
+
+| operation | entries | reps | median total | per entry |
+|---|---:|---:|---:|---:|
+| parse+dedupe (unique) | 10 | 2845 | 0.060 ms | 6011 ns |
+| parse+dedupe (50% dup) | 20 | 1500 | 0.123 ms | 6161 ns |
+| rank select_candidates (no history) | 10 | 2388 | 0.030 ms | 3022 ns |
+| store record_run (fresh db) | 10 | 1031 | 0.156 ms | 15621 ns |
+| store reliability query | 10 | 3225 | 0.038 ms | 3825 ns |
+| simulator classify_dns+private | 10 | 10000 | 0.000 ms | 8 ns |
+| parse+dedupe (unique) | 100 | 291 | 0.699 ms | 6991 ns |
+| parse+dedupe (50% dup) | 200 | 59 | 1.379 ms | 6893 ns |
+| rank select_candidates (no history) | 100 | 969 | 0.178 ms | 1778 ns |
+| store record_run (fresh db) | 100 | 153 | 1.184 ms | 11838 ns |
+| store reliability query | 100 | 736 | 0.230 ms | 2299 ns |
+| simulator classify_dns+private | 100 | 10000 | 0.001 ms | 7 ns |
+| parse+dedupe (unique) | 1000 | 28 | 6.608 ms | 6608 ns |
+| parse+dedupe (50% dup) | 2000 | 14 | 12.962 ms | 6481 ns |
+| rank select_candidates (no history) | 1000 | 91 | 1.967 ms | 1967 ns |
+| store record_run (fresh db) | 1000 | 15 | 12.558 ms | 12558 ns |
+| store reliability query | 1000 | 76 | 2.525 ms | 2525 ns |
+| simulator classify_dns+private | 1000 | 10000 | 0.006 ms | 6 ns |
+| parse+dedupe (unique) | 10000 | 2 | 69.539 ms | 6954 ns |
+| parse+dedupe (50% dup) | 20000 | 1 | 147.909 ms | 7395 ns |
+| rank select_candidates (no history) | 10000 | 8 | 23.113 ms | 2311 ns |
+| store record_run (fresh db) | 10000 | 1 | 136.073 ms | 13607 ns |
+| store reliability query | 10000 | 6 | 30.472 ms | 3047 ns |
+| simulator classify_dns+private | 10000 | 3167 | 0.063 ms | 6 ns |
+
+Hotspot found and fixed: `Store::select_candidates` re-prepared both
+per-bridge SQL statements for every candidate. Preparing once per
+call took rank at 10k entries from 238 ms (23.8 µs/entry, first run)
+to 23 ms (2.3 µs/entry), ~10×, with identical semantics (existing
+store tests pass unchanged). Remaining per-entry costs are linear
+with no superlinear step between 1k and 10k: parse ~6.6–7.0 µs,
+store insert ~12.6–13.6 µs (includes per-result re-parse + upsert in
+one transaction), reliability query ~2.5–3.0 µs. No other egregious
+hotspot found at these sizes; on-disk (WAL) store timings are
+UNVERIFIED — the bench is in-memory only.

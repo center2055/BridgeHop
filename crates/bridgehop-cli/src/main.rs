@@ -72,6 +72,38 @@ enum Command {
     /// Circumvention Settings API. Ordering hint only; local VERIFIED
     /// results always win. Fetching needs --consent (reveals your IP).
     CountryHints(CountryHintsArgs),
+    /// Blocking diagnosis (§9.3): rank hypotheses (DNS poisoning, SNI
+    /// filtering, TLS reset, address block, volume cut, UDP filtering,
+    /// shutdown) from evidence. Opt-in: needs --consent. Hypotheses
+    /// only, never proof and never a bridge verdict. JSON on stdout.
+    /// Exit 0 = report produced, 1 = consent missing, 2 = error.
+    Diagnose(DiagnoseArgs),
+}
+
+#[derive(Args)]
+struct DiagnoseArgs {
+    /// Opt in to diagnosis. Without it nothing is probed or classified.
+    /// Live probing (--check-controls) is visible to your network
+    /// provider, like any other connection.
+    #[arg(long)]
+    consent: bool,
+    /// Evidence JSON file (Observations fields; missing = unmeasured).
+    /// May include failure_codes from a verify run.
+    #[arg(long)]
+    evidence: Option<PathBuf>,
+    /// Also probe foreign/domestic control hosts (A5) and merge the
+    /// result into the evidence. Needs --consent.
+    #[arg(long)]
+    check_controls: bool,
+    /// Foreign control host URL.
+    #[arg(long, default_value = "https://check.torproject.org/api/ip")]
+    control_foreign: String,
+    /// Domestic control host URL (set one domestic on your network).
+    #[arg(long, default_value = "")]
+    control_domestic: String,
+    /// Per-control probe timeout in milliseconds.
+    #[arg(long, default_value_t = 5000)]
+    timeout_ms: u64,
 }
 
 #[derive(Args)]
@@ -124,6 +156,17 @@ struct ConnectArgs {
     /// Path to the pluggable-transport client (managed mode).
     #[arg(long)]
     pt: Option<PathBuf>,
+    /// A10 warm standby: keep VERIFIED/STABLE bridges from the store
+    /// warm (active + standby), ordered for --network-label. Real tor
+    /// connections, visible to your network provider.
+    #[arg(long)]
+    standby: bool,
+    /// Network label for standby ordering (per-network memory).
+    #[arg(long, default_value = "")]
+    network_label: String,
+    /// How many bridges to keep warm in standby mode (1-4).
+    #[arg(long, default_value_t = 2)]
+    warm: usize,
 }
 
 #[derive(Args)]
@@ -391,6 +434,18 @@ struct SourcesArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = SourcesFormat::Lines)]
     format: SourcesFormat,
+    /// §9.2 parallel routes: race direct/system-proxy/user-proxy/CDN
+    /// routes under one deadline and report per-source statuses
+    /// (JSON includes them; lines mode prints them on stderr).
+    #[arg(long)]
+    parallel: bool,
+    /// User proxy URL for the parallel fetch (http:// or https://;
+    /// SOCKS is reported Unsupported in this build).
+    #[arg(long)]
+    proxy: Option<String>,
+    /// Shared deadline for all parallel routes, seconds.
+    #[arg(long, default_value_t = 25)]
+    deadline_secs: u64,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -444,6 +499,7 @@ async fn main() -> ExitCode {
         Command::Connect(args) => run_connect(*args).await,
         Command::ParamLab(args) => run_param_lab(*args).await,
         Command::CountryHints(args) => run_country_hints(args).await,
+        Command::Diagnose(args) => run_diagnose(args).await,
     };
     match ok {
         Ok(true) => ExitCode::SUCCESS,
@@ -558,6 +614,77 @@ async fn run_scan(args: ScanArgs) -> io::Result<bool> {
     Ok(results.iter().any(ScanResult::is_working))
 }
 
+/// §9.3 blocking diagnosis: opt-in, hypothesis-only, JSON on stdout.
+/// Live probing happens only with --check-controls (and --consent),
+/// reusing the A5 control-host probe; evidence-file classification is
+/// pure and touches no network.
+async fn run_diagnose(args: DiagnoseArgs) -> io::Result<bool> {
+    if !args.consent {
+        eprintln!(
+            "diagnose is opt-in: pass --consent to classify evidence{}",
+            if args.check_controls {
+                " and probe control hosts (visible to your network provider)"
+            } else {
+                ""
+            }
+        );
+        return Ok(false);
+    }
+    let mut observations = match &args.evidence {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)?;
+            serde_json::from_str::<bridgehop_core::diagnose::Observations>(&text)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
+        }
+        None => bridgehop_core::diagnose::Observations::default(),
+    };
+    // Failure codes in the evidence file also map to observations.
+    if !observations.failure_codes.is_empty() {
+        let codes: Vec<&str> = observations
+            .failure_codes
+            .iter()
+            .map(|c| c.as_str())
+            .collect();
+        let derived = bridgehop_core::diagnose::Observations::from_failure_codes(&codes);
+        if observations.tcp_bridge.is_none() {
+            observations.tcp_bridge = derived.tcp_bridge;
+        }
+        if observations.tls_target_sni.is_none() {
+            observations.tls_target_sni = derived.tls_target_sni;
+        }
+        if observations.dns_system.is_none() {
+            observations.dns_system = derived.dns_system;
+        }
+        if observations.transfer_cut_bytes.is_empty() {
+            observations.transfer_cut_bytes = derived.transfer_cut_bytes;
+        }
+    }
+    if args.check_controls {
+        let hosts = bridgehop_core::verify::advanced::ControlHosts {
+            foreign: args.control_foreign.clone(),
+            domestic: args.control_domestic.clone(),
+        };
+        let report = bridgehop_core::verify::advanced::check_controls(
+            &hosts,
+            Duration::from_millis(args.timeout_ms),
+        )
+        .await;
+        observations.merge_control_report(&report);
+    }
+    let report = bridgehop_core::diagnose::diagnose(&observations);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).expect("diagnosis serialize")
+    );
+    if let Some(primary) = report.primary() {
+        eprintln!(
+            "{}: {} ({}) — next: {}",
+            report.label, primary.title, primary.confidence_wording, primary.next_step
+        );
+    }
+    Ok(true)
+}
+
 async fn run_sources(args: SourcesArgs) -> io::Result<bool> {
     if args.list {
         println!("Transports: {}", sources::SOURCE_TRANSPORTS.join(", "));
@@ -565,12 +692,47 @@ async fn run_sources(args: SourcesArgs) -> io::Result<bool> {
         return Ok(true);
     }
 
-    let client = sources::http_client();
     let selection = Selection {
         transport: args.transport.clone(),
         category: args.category.into(),
         ipv6: args.ipv6,
     };
+    if args.parallel {
+        let config = sources::RouteConfig {
+            deadline: Duration::from_secs(args.deadline_secs.max(1)),
+            user_proxy: args.proxy.clone(),
+            ..sources::RouteConfig::default()
+        };
+        let result = sources::fetch_parallel_with_cache(&selection, &config).await;
+        match args.format {
+            SourcesFormat::Lines => {
+                for line in &result.lines {
+                    println!("{line}");
+                }
+                for status in &result.statuses {
+                    eprintln!(
+                        "source {:?} {:?} {} ({} lines, {} ms) {}",
+                        status.route,
+                        status.outcome,
+                        status.source,
+                        status.lines,
+                        status.elapsed_ms,
+                        status.detail
+                    );
+                }
+            }
+            SourcesFormat::Json => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).expect("result serialize")
+                );
+            }
+        }
+        eprintln!("{}", result.label);
+        return Ok(result.ok);
+    }
+
+    let client = sources::http_client();
     match sources::fetch_with_cache(&selection, &client).await {
         Ok(result) => {
             match args.format {
@@ -1025,6 +1187,92 @@ async fn run_connect(args: ConnectArgs) -> io::Result<bool> {
         let _ = tokio::signal::ctrl_c().await;
         signal.cancel();
     });
+
+    // A10 warm standby: VERIFIED/STABLE bridges from the store, ordered
+    // for this network, kept warm with promotion on active death.
+    if args.standby {
+        use bridgehop_core::verify::standby::{
+            candidates_from_verified_lines, order_preverified, ManagedTorSpawner, StandbyConfig,
+            StandbyPool,
+        };
+        use bridgehop_core::verify::VerifyOptions;
+        use std::collections::HashSet;
+        eprintln!(
+            "warning: standby mode keeps real tor connections warm; this is \
+             visible to your network provider like any other connection"
+        );
+        let store = Store::open().map_err(io::Error::other)?;
+        // All labels: order_preverified ranks same-label first, then
+        // unlabelled, then other-label (per-network memory, A10).
+        let verified = store.verified_lines("").map_err(io::Error::other)?;
+        let ordered = order_preverified(
+            candidates_from_verified_lines(&verified),
+            &args.network_label,
+            &HashSet::new(),
+        );
+        if ordered.is_empty() {
+            eprintln!("no VERIFIED/STABLE bridges in the store; run verify first");
+            return Ok(false);
+        }
+        eprintln!(
+            "standby: {} candidate(s), keeping {} warm",
+            ordered.len(),
+            args.warm.clamp(1, 4)
+        );
+        let opts = VerifyOptions {
+            tor_path: args.tor.clone(),
+            pt_path: args.pt.clone(),
+            ..Default::default()
+        };
+        let mut pool = StandbyPool::new(
+            ordered,
+            StandbyConfig {
+                target_warm: args.warm,
+                ..Default::default()
+            },
+        );
+        let mut spawner = ManagedTorSpawner {
+            opts,
+            control_timeout: Duration::from_secs(60),
+        };
+        loop {
+            let report = pool.maintain(&mut spawner, unix_now()).await;
+            eprintln!(
+                "standby: warm={:?} active={:?} spawned={} dropped={}",
+                report.warm,
+                report.active,
+                report.spawned.len(),
+                report.dropped.len()
+            );
+            let upstreams = pool.upstreams();
+            if upstreams.is_empty() {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => continue,
+                }
+            }
+            let cycle = CancellationToken::new();
+            let cycle_signal = cycle.clone();
+            let parent = cancel.clone();
+            tokio::spawn(async move {
+                parent.cancelled().await;
+                cycle_signal.cancel();
+            });
+            let forwarder = tokio::spawn(run_connect_forwarder(bind, upstreams, cycle.clone()));
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+            }
+            cycle.cancel();
+            let _ = forwarder.await;
+            if cancel.is_cancelled() {
+                break;
+            }
+        }
+        pool.shutdown_all().await;
+        eprintln!("connect mode stopped; standby tors shut down");
+        return Ok(true);
+    }
 
     // Managed mode (A9 lifecycle): one isolated tor per bridge, health
     // checks, failover order, exponential-backoff restarts.

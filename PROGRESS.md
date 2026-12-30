@@ -248,3 +248,28 @@ the Windows target.
   1 live ignored, cargo deny ok, UI locales 8x190 check/build 0/0,
   Termux 103/103. Windows-gnu clippy NOT RUN (zig absent); PR CI is
   the Windows proof after parent push.
+
+### Spec remainder sweep (§9.2/§9.3/§14/§15, A1/A10, K7/K8, shellcheck, owner-apply)
+
+- §9.3 diagnosis: pure hypothesis classifier + `diagnose --consent`
+  CLI; never certainty, evidence/counter-evidence, HYPOTHESIS_ONLY.
+- §9.2 sources: parallel routes under one deadline, per-source
+  status, empty/stale labelled failure, verified-bridge route =
+  labelled Unsupported stub; live URL check in docs/SOURCES-CHECK.md
+  (Statically unreliable, obfs4_ipv6_tested empty everywhere,
+  meek.azureedge.net empty reply — labelled, not substituted).
+- §15 property tests: 16 deterministic seeded tests, zero new deps;
+  3 real bugs found+fixed (unhex panic, normaliser idempotence,
+  SOCKS arg split >255B).
+- §14 bench: measured at 10/100/1k/10k in docs/TEST-RESULTS.md;
+  select_candidates hotspot fixed (rank 238ms→23ms at 10k).
+- A10 standby pool + `connect --standby` CLI wiring (opt-in, warning,
+  per-network ordering); A1 S2L live capture + tor-proto evaluation
+  (DECISIONS #11, PARTIAL).
+- K7/K8 packaging scripts (pinned bundle 16.0.4, sha256 + fail-closed
+  signature, 16KB alignment check) UNVERIFIED until CI/device.
+- ShellCheck 0.12.0 run: 23 Termux findings fixed, all scripts clean,
+  suite 103/103. Owner-apply bundle verified (patch applies to fresh
+  main, byte-identical workflows).
+- Gates: fmt 0, clippy -D warnings 0, tests 165+16 passed/1 ignored,
+  deny ok, UI 8×190 check/build 0/0, Termux 103/103, shellcheck 0.
