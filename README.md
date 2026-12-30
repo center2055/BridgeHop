@@ -35,6 +35,10 @@ companion that shares the same engine.
   timeline, typed failure codes, safety caps (12 candidates, 2 concurrent, stop after
   3 VERIFIED), per-network quarantine/ranking, flight-recorder export, and
   VERIFIED-only export with test time and network label.
+- **Local on-device AI (dynamic)** — learns only from your own verify history on this
+  device (no cloud, no telemetry), re-orders candidates live during a run, adapts
+  timeouts/concurrency within the safety caps, and explains each prediction in plain
+  words in all 8 languages. Predictions order candidates; they are never a verdict.
 - **Deep verify** (desktop) — optionally launch the real obfs4 client (lyrebird/obfs4proxy) to
   confirm an actual handshake; prompts you to install it if it's missing.
 - **Scan history & reliability** — every eligible probe (success and failure) is recorded;

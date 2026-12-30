@@ -903,3 +903,61 @@ pub async fn ai_wipe() -> Result<AiStatus, String> {
     .await
     .map_err(|e| e.to_string())?
 }
+
+/// Explain local-AI predictions for pasted bridge lines (A24): pure
+/// on-device inference, no network traffic, prediction is never a
+/// verdict. Feature keys are translated by the UI (`verify.feature.*`).
+#[tauri::command]
+pub async fn ai_explain(
+    lines: Vec<String>,
+    network_label: String,
+) -> Result<Vec<bridgehop_core::verify::ai::AiPrediction>, String> {
+    tokio::task::spawn_blocking(move || {
+        use bridgehop_core::verify::ai::{AiModel, FeatureContext};
+        let store = Store::open().map_err(|e| e.to_string())?;
+        if !store.ai_enabled().map_err(|e| e.to_string())? {
+            return Err("local AI is disabled".to_string());
+        }
+        let bridges = parse_bridge_lines(lines.iter().map(String::as_str));
+        if bridges.is_empty() {
+            return Err("no bridge lines found in input".to_string());
+        }
+        let model = store
+            .load_ai_model()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| AiModel::spec_prior(unix_now()));
+        let history = store.ai_history(2000).map_err(|e| e.to_string())?;
+        let predictions = bridges
+            .iter()
+            .map(|bridge| {
+                let mut ctx = FeatureContext {
+                    hour_of_day: ((unix_now() / 3600) % 24) as f64,
+                    network_label: network_label.clone(),
+                    ..Default::default()
+                };
+                for (past, record) in &history {
+                    if past.id != bridge.id
+                        || !record.representative
+                        || record.verdict == bridgehop_core::verify::VerifyVerdict::Cancelled
+                    {
+                        continue;
+                    }
+                    ctx.past_attempts += 1;
+                    if record.verdict.is_verified() {
+                        ctx.past_successes += 1;
+                    }
+                    if record.bootstrap_percent >= 100 {
+                        ctx.past_bootstraps += 1;
+                    }
+                    if !network_label.is_empty() && record.network_label == network_label {
+                        ctx.network_match = true;
+                    }
+                }
+                model.predict(bridge, &ctx)
+            })
+            .collect();
+        Ok(predictions)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

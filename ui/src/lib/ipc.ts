@@ -410,6 +410,24 @@ export async function aiWipe(): Promise<AiStatus> {
   return invoke<AiStatus>('ai_wipe');
 }
 
+export interface AiPrediction {
+  bridge_id: string;
+  transport: string;
+  probability: number;
+  interval_low: number;
+  interval_high: number;
+  uncertainty: number;
+  basis: string;
+  top_features: { feature: string; value: number; contribution: number }[];
+}
+
+export async function aiExplain(
+  lines: string[],
+  networkLabel: string
+): Promise<AiPrediction[]> {
+  return invoke<AiPrediction[]>('ai_explain', { lines, networkLabel });
+}
+
 export async function doctor(): Promise<DoctorReport> {
   return invoke<DoctorReport>('doctor');
 }

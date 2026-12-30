@@ -270,6 +270,9 @@
     "aiRounds": "دورهای S4",
     "aiRoundsNote": "هر دور روی مدار تازه دادهٔ واقعی جابه‌جا می‌کند (پیش‌فرض ۳).",
     "aiDynamic": "ترتیب‌دهی پویای AI حین اجرا",
+    "aiExplain": "توضیح پیش‌بینی خط‌های واردشده",
+    "aiPrediction": "موفقیت پیش‌بینی‌شده {pct}٪ (بازه {low} تا {high}٪)",
+    "aiWhy": "چرا:",
     "roundsSummary": "{ok}/{total} دور موفق · تأخیر p50 {p50} ms · p95 {p95} ms",
     "pathDiversity": "تنوع مسیر {score}",
     "feature": {

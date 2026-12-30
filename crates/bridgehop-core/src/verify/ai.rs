@@ -71,7 +71,7 @@ pub const FEATURE_NAMES: &[&str] = &[
 ];
 
 /// Plain-words explanation of one feature (English; UI locales carry
-/// the same keys as `verify.aiFeature.<name>` in 8 languages).
+/// the same keys as `verify.feature.<name>` in 8 languages).
 pub fn feature_plain_words(name: &str) -> &'static str {
     match name {
         "transport_vanilla" => "plain vanilla bridge (no obfuscation)",
@@ -635,7 +635,7 @@ impl AiModel {
 /// One feature's signed push on a prediction (logit units).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureContribution {
-    /// Stable feature key; UI translates via `verify.ai.feature.*`.
+    /// Stable feature key; UI translates via `verify.feature.*`.
     pub feature: String,
     pub value: f64,
     pub contribution: f64,
@@ -1038,10 +1038,10 @@ pub fn select_active(candidates: Vec<ActiveCandidate>, limit: usize) -> Vec<Acti
                 + 0.15 * bonus;
             let better = match best {
                 None => true,
-                Some((_, best_score, _)) => {
+                Some((best_idx, best_score, _)) => {
                     score > best_score + 1e-12
                         || ((score - best_score).abs() <= 1e-12
-                            && cand.bridge.id < pool[best.unwrap().0].bridge.id)
+                            && cand.bridge.id < pool[best_idx].bridge.id)
                 }
             };
             if better {

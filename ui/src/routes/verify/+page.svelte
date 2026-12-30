@@ -9,13 +9,15 @@
     aiTrain,
     aiSetEnabled,
     aiWipe,
+    aiExplain,
     onVerifyProgress,
     inTauri,
     isMobile,
     type VerifyRecord,
     type DoctorReport,
     type VerifiedLine,
-    type AiStatus
+    type AiStatus,
+    type AiPrediction
   } from '$lib/ipc';
   import { t } from '$lib/i18n.svelte';
 
@@ -32,6 +34,7 @@
   let ai = $state<AiStatus | null>(null);
   let rounds = $state(3);
   let aiDynamic = $state(true);
+  let predictions = $state<AiPrediction[]>([]);
 
   const STAGES = ['S0', 'S1', 'S2', 'S2L', 'S3', 'S4', 'S5'];
 
@@ -73,6 +76,22 @@
     if (f === 'cancelled') return t('verify.explain.cancelled');
     if (f === 'local_network_down') return t('verify.explain.networkDown');
     return t('verify.explain.generic', { code: f || r.verdict });
+  }
+
+  async function explainPredictions() {
+    const input = lines
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (input.length === 0) {
+      error = t('verify.msg.addOne');
+      return;
+    }
+    error = null;
+    predictions = await aiExplain(input, networkLabel).catch((e) => {
+      error = String(e);
+      return [];
+    });
   }
 
   async function run() {
@@ -205,7 +224,38 @@
             ai = await aiWipe().catch(() => ai);
           }}>{t('verify.aiWipe')}</button
         >
+        <button class="btn" disabled={!ai.enabled} onclick={explainPredictions}>
+          {t('verify.aiExplain')}
+        </button>
       </div>
+      {#if predictions.length > 0}
+        <ul class="verified-list" aria-live="polite">
+          {#each predictions as pred (pred.bridge_id)}
+            <li>
+              <span class="chip">{pred.transport}</span>
+              <span class="mono muted">{pred.bridge_id.slice(0, 8)}…</span>
+              <span>
+                {t('verify.aiPrediction', {
+                  pct: Math.round(pred.probability * 100),
+                  low: Math.round(pred.interval_low * 100),
+                  high: Math.round(pred.interval_high * 100)
+                })}
+              </span>
+              {#if pred.top_features.length > 0}
+                <span class="muted">
+                  {t('verify.aiWhy')}
+                  {pred.top_features
+                    .map(
+                      (f) =>
+                        `${t(`verify.feature.${f.feature}`)} (${f.contribution >= 0 ? '+' : ''}${f.contribution.toFixed(2)})`
+                    )
+                    .join(' · ')}
+                </span>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
     {/if}
   </section>
 

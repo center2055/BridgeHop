@@ -359,7 +359,7 @@ async fn fetch_outcomes(selection: &Selection, client: &reqwest::Client) -> Vec<
         let transport = *transport;
         let (category, ipv6) = (selection.category, selection.ipv6);
         set.spawn(async move {
-            (
+            Some((
                 index,
                 fetch_collector_outcome(
                     transport,
@@ -371,22 +371,17 @@ async fn fetch_outcomes(selection: &Selection, client: &reqwest::Client) -> Vec<
                     Duration::from_secs(25),
                 )
                 .await,
-            )
+            ))
         });
     }
     for (offset, (name, _)) in builtin::ALL.iter().enumerate() {
         let index = COLLECTOR_TRANSPORTS.len() + offset;
         let name = *name;
-        set.spawn(async move {
-            (
-                index,
-                builtin_outcome(name).expect("shipped built-in pool always resolves"),
-            )
-        });
+        set.spawn(async move { builtin_outcome(name).map(|outcome| (index, outcome)) });
     }
     let mut outcomes: Vec<(usize, TransportOutcome)> = Vec::new();
     while let Some(joined) = set.join_next().await {
-        if let Ok(item) = joined {
+        if let Ok(Some(item)) = joined {
             outcomes.push(item);
         }
     }
@@ -1263,28 +1258,23 @@ async fn fetch_parallel_outcomes(
         let (category, ipv6) = (selection.category, selection.ipv6);
         set.spawn(async move {
             let base_refs: Vec<&str> = bases.iter().map(|b| b.as_str()).collect();
-            (
+            Some((
                 index,
                 fetch_parallel_collector_outcome(
                     &transport, category, ipv6, &base_refs, &config, deadline,
                 )
                 .await,
-            )
+            ))
         });
     }
     for (offset, (name, _)) in builtin::ALL.iter().enumerate() {
         let index = COLLECTOR_TRANSPORTS.len() + offset;
         let name = *name;
-        set.spawn(async move {
-            (
-                index,
-                builtin_outcome(name).expect("shipped built-in pool always resolves"),
-            )
-        });
+        set.spawn(async move { builtin_outcome(name).map(|outcome| (index, outcome)) });
     }
     let mut outcomes: Vec<(usize, TransportOutcome)> = Vec::new();
     while let Some(joined) = set.join_next().await {
-        if let Ok(item) = joined {
+        if let Ok(Some(item)) = joined {
             outcomes.push(item);
         }
     }

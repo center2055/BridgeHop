@@ -270,6 +270,9 @@
     "aiRounds": "S4 rounds",
     "aiRoundsNote": "Each round moves real data on a fresh circuit (default 3).",
     "aiDynamic": "Dynamic AI ordering during the run",
+    "aiExplain": "Explain predictions for pasted lines",
+    "aiPrediction": "predicted success {pct}% (range {low}–{high}%)",
+    "aiWhy": "Why:",
     "roundsSummary": "{ok}/{total} rounds ok · latency p50 {p50} ms · p95 {p95} ms",
     "pathDiversity": "path diversity {score}",
     "feature": {

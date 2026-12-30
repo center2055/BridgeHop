@@ -270,6 +270,9 @@
     "aiRounds": "S4-Runden",
     "aiRoundsNote": "Jede Runde bewegt echte Daten über einen frischen Circuit (Standard 3).",
     "aiDynamic": "Dynamische KI-Reihenfolge während des Laufs",
+    "aiExplain": "Vorhersagen für eingefügte Zeilen erklären",
+    "aiPrediction": "vorhergesagter Erfolg {pct}% (Bereich {low}–{high}%)",
+    "aiWhy": "Warum:",
     "roundsSummary": "{ok}/{total} Runden ok · Latenz p50 {p50} ms · p95 {p95} ms",
     "pathDiversity": "Pfadvielfalt {score}",
     "feature": {

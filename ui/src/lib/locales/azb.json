@@ -270,6 +270,9 @@
     "aiRounds": "S4 دورلاری",
     "aiRoundsNote": "هر دور تازه مدار اوستونده واقعی داده داشییر (پیش‌فرض ۳).",
     "aiDynamic": "اجرا زامانی پویا AI سیرالاما",
+    "aiExplain": "یاپیشدیریلان سطرلر اوچون تخمینلری ایضاح ائت",
+    "aiPrediction": "تخمین ائدیلن اوغور {pct}٪ (آرالیق {low}–{high}٪)",
+    "aiWhy": "نییه:",
     "roundsSummary": "{ok}/{total} دور موفق · تأخیر p50 {p50} ms · p95 {p95} ms",
     "pathDiversity": "مسیر تنوعی {score}",
     "feature": {

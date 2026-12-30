@@ -851,20 +851,39 @@ async fn run_scan(args: ScanArgs) -> io::Result<bool> {
             while let Some(result) = rx.recv().await {
                 print_row(&result);
             }
-            let results = handle.await.expect("scan task panicked");
+            let results = match handle.await {
+                Ok(results) => results,
+                Err(err) => {
+                    eprintln!("scan task failed: {err}");
+                    return Ok(false);
+                }
+            };
             print_summary(&results, total);
             results
         }
         OutputFormat::Json => {
             while rx.recv().await.is_some() {}
-            let results = handle.await.expect("scan task panicked");
-            let json = serde_json::to_string_pretty(&results).expect("results serialize");
+            let results = match handle.await {
+                Ok(results) => results,
+                Err(err) => {
+                    eprintln!("scan task failed: {err}");
+                    return Ok(false);
+                }
+            };
+            let json = serde_json::to_string_pretty(&results)
+                .unwrap_or_else(|err| format!("{{\"error\":\"serialize failed: {err}\"}}"));
             println!("{json}");
             results
         }
         OutputFormat::Plain | OutputFormat::Torrc => {
             while rx.recv().await.is_some() {}
-            let results = handle.await.expect("scan task panicked");
+            let results = match handle.await {
+                Ok(results) => results,
+                Err(err) => {
+                    eprintln!("scan task failed: {err}");
+                    return Ok(false);
+                }
+            };
             // Emit only the bridges that actually work, so the output is a reusable bridge list.
             let working: Vec<String> = results
                 .iter()
@@ -961,7 +980,8 @@ async fn run_diagnose(args: DiagnoseArgs) -> io::Result<bool> {
     let report = bridgehop_core::diagnose::diagnose(&observations);
     println!(
         "{}",
-        serde_json::to_string_pretty(&report).expect("diagnosis serialize")
+        serde_json::to_string_pretty(&report)
+            .unwrap_or_else(|err| format!("{{\"error\":\"serialize failed: {err}\"}}"))
     );
     if let Some(primary) = report.primary() {
         eprintln!(
@@ -987,7 +1007,8 @@ async fn run_sources(args: SourcesArgs) -> io::Result<bool> {
             SourcesFormat::Json => {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&result).expect("result serialize")
+                    serde_json::to_string_pretty(&result)
+                        .unwrap_or_else(|err| format!("{{\"error\":\"serialize failed: {err}\"}}"))
                 );
             }
         }
@@ -1032,7 +1053,8 @@ async fn run_sources(args: SourcesArgs) -> io::Result<bool> {
             SourcesFormat::Json => {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&result).expect("result serialize")
+                    serde_json::to_string_pretty(&result)
+                        .unwrap_or_else(|err| format!("{{\"error\":\"serialize failed: {err}\"}}"))
                 );
             }
         }
@@ -1050,7 +1072,8 @@ async fn run_sources(args: SourcesArgs) -> io::Result<bool> {
                     }
                 }
                 SourcesFormat::Json => {
-                    let json = serde_json::to_string_pretty(&result).expect("result serialize");
+                    let json = serde_json::to_string_pretty(&result)
+                        .unwrap_or_else(|err| format!("{{\"error\":\"serialize failed: {err}\"}}"));
                     println!("{json}");
                 }
             }
@@ -2092,7 +2115,10 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
         let jitter = args.jitter_ms;
         let stop_after = args.stop_after;
         join.spawn(async move {
-            let _permit = semaphore.acquire().await.expect("semaphore open");
+            let _permit = match semaphore.acquire().await {
+                Ok(permit) => permit,
+                Err(_) => return None,
+            };
             if jitter > 0 && i > 0 {
                 // Deterministic-ish jitter without a rand dependency.
                 let wait = (i as u64 * 2654435761 % jitter.max(1)) + jitter / 2;

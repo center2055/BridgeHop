@@ -361,3 +361,23 @@ the Windows target.
   webtunnel p=0.33 vs vanilla p=0.11 with plain-words features.
   Live S4/AI ordering UNVERIFIED (proxy egress); phone
   HARDWARE-PENDING. TRACEABILITY 103 IDs: 81 FIXED (78.6%).
+
+## Final microscopic bug/warning hunt (2026-12-30)
+- Fixed reachable panics: built-in source tasks no longer `expect`
+  (missing pool = skipped outcome), CLI scan-task join and semaphore
+  acquire fail gracefully, JSON serialization errors are reported not
+  panicked, AI tie-break no longer unwraps.
+- Fixed dead explainability: `verify.feature.*` locale keys existed
+  in 8 languages but the UI never rendered them; added Tauri
+  `ai_explain` command + Verify-page prediction explanation list
+  (8 locales now 267 keys, parity OK) and corrected stale core
+  comments naming the wrong key path.
+- Gates: fmt 0, clippy core+cli --all-targets -D warnings 0,
+  224 unit + 16 property tests passed / 1 live ignored, cargo deny
+  ok, UI check/build 0/0, Termux 103/103, bash -n clean.
+  ShellCheck NOT RUN (binary absent; scripts unchanged).
+  Tauri crate compile UNVERIFIED here (no gdk-3.0; rustfmt-clean,
+  CI covers it). No TODO/FIXME/todo!/unimplemented! in production
+  code; remaining expect/unwrap are documented-infallible.
+  Security grep: no hardcoded secrets, no secret argv, loopback-only
+  binding enforced.

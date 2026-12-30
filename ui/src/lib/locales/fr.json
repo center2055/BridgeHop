@@ -270,6 +270,9 @@
     "aiRounds": "tours S4",
     "aiRoundsNote": "Chaque tour déplace de vraies données sur un circuit neuf (défaut 3).",
     "aiDynamic": "Ordre IA dynamique pendant l'exécution",
+    "aiExplain": "Expliquer les prédictions des lignes collées",
+    "aiPrediction": "succès prédit {pct} % (plage {low}–{high} %)",
+    "aiWhy": "Pourquoi :",
     "roundsSummary": "{ok}/{total} tours ok · latence p50 {p50} ms · p95 {p95} ms",
     "pathDiversity": "diversité de chemin {score}",
     "feature": {

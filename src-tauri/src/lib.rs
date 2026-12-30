@@ -107,7 +107,8 @@ pub fn run() {
             commands::ai_status,
             commands::ai_train,
             commands::ai_set_enabled,
-            commands::ai_wipe
+            commands::ai_wipe,
+            commands::ai_explain
         ])
         .run(tauri::generate_context!())
         .expect("error while running BridgeHop");

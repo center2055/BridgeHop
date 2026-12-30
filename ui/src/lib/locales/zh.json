@@ -270,6 +270,9 @@
     "aiRounds": "S4 轮次",
     "aiRoundsNote": "每轮在新电路上传输真实数据（默认 3）。",
     "aiDynamic": "运行中动态 AI 排序",
+    "aiExplain": "解释所粘贴桥接行的预测",
+    "aiPrediction": "预测成功率 {pct}%（范围 {low}–{high}%）",
+    "aiWhy": "原因：",
     "roundsSummary": "{ok}/{total} 轮成功 · 延迟 p50 {p50} ms · p95 {p95} ms",
     "pathDiversity": "路径多样性 {score}",
     "feature": {
