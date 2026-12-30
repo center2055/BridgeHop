@@ -9,6 +9,7 @@
 //! - Cancelled is evidence-free and excluded from statistics (D13).
 
 pub mod advanced;
+pub mod ai;
 pub mod connect;
 pub mod control;
 pub mod data;
@@ -306,6 +307,14 @@ pub struct VerifyOptions {
     /// first S4 success (consented, capped at 5 min by ProfileOptions
     /// validation in the CLI). Zero = no soak.
     pub soak: Duration,
+    /// A25 multi-round S4: independent data rounds on fresh circuits
+    /// (unique SOCKS credentials per round). 1 = classic single round.
+    /// The CLI defaults to 3; >3 needs profiler consent there.
+    pub rounds: u32,
+    /// Plain-HTTP target probed once per round (in addition to the
+    /// HTTPS check/payload): some censors treat HTTP and HTTPS exits
+    /// differently, and the difference is evidence. Empty = skip.
+    pub http_check_url: String,
 }
 
 impl Default for VerifyOptions {
@@ -326,8 +335,114 @@ impl Default for VerifyOptions {
             session_id: String::new(),
             warm_from: None,
             soak: Duration::ZERO,
+            rounds: 1,
+            http_check_url: "http://check.torproject.org/api/ip".into(),
         }
     }
+}
+
+/// One S4 data round (A25): a fresh circuit (unique SOCKS
+/// credentials), Tor-use confirmation, HTTPS payload, HTTP probe and
+/// the A4/A17 transfer classification for that round alone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoundRecord {
+    pub round: u32,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_tor: Option<bool>,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_byte_ms: Option<u64>,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throughput_bps: Option<u64>,
+    /// Exit relay fingerprint observed for this round's circuit, when
+    /// circuit-status exposed it. Relay fingerprints are public IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_fingerprint: Option<String>,
+    /// Hostname travelled inside SOCKS and resolved through Tor (T8):
+    /// true when the HTTPS check answered at all.
+    pub dns_through_tor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_class: Option<String>,
+}
+
+/// Distribution summary over multi-round measurements (A25).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct RoundStats {
+    pub rounds_ok: u32,
+    pub rounds_total: u32,
+    pub latency_p50_ms: Option<u64>,
+    pub latency_p95_ms: Option<u64>,
+    pub throughput_p50_bps: Option<u64>,
+    pub throughput_p95_bps: Option<u64>,
+    /// Mean absolute deviation of first-byte latency, ms.
+    pub jitter_ms: Option<u64>,
+}
+
+fn percentile_u64(values: &mut [u64], pct: f64) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let rank = ((pct / 100.0) * values.len() as f64).ceil() as usize;
+    Some(values[rank.saturating_sub(1).min(values.len() - 1)])
+}
+
+/// Pure distribution summary; failed rounds count in the denominator
+/// but contribute no latency/throughput samples.
+pub fn round_stats(rounds: &[RoundRecord]) -> RoundStats {
+    let ok: Vec<&RoundRecord> = rounds.iter().filter(|r| r.ok).collect();
+    let mut lat: Vec<u64> = ok.iter().filter_map(|r| r.first_byte_ms).collect();
+    let mut thr: Vec<u64> = ok.iter().filter_map(|r| r.throughput_bps).collect();
+    let jitter_ms = if lat.len() >= 2 {
+        let mean = lat.iter().sum::<u64>() as f64 / lat.len() as f64;
+        Some(
+            (lat.iter().map(|v| (*v as f64 - mean).abs()).sum::<f64>() / lat.len() as f64).round()
+                as u64,
+        )
+    } else {
+        None
+    };
+    RoundStats {
+        rounds_ok: ok.len() as u32,
+        rounds_total: rounds.len() as u32,
+        latency_p50_ms: percentile_u64(&mut lat.clone(), 50.0),
+        latency_p95_ms: percentile_u64(&mut lat, 95.0),
+        throughput_p50_bps: percentile_u64(&mut thr.clone(), 50.0),
+        throughput_p95_bps: percentile_u64(&mut thr, 95.0),
+        jitter_ms,
+    }
+}
+
+/// Path diversity (A26): distinct exits and middles over observed
+/// circuit paths, 0..=1. One path repeated is 0 diversity beyond the
+/// guard; every round a fresh exit+middle approaches 1.
+pub fn path_diversity_score(paths: &[Vec<String>]) -> Option<f64> {
+    let usable: Vec<&Vec<String>> = paths.iter().filter(|p| p.len() >= 2).collect();
+    if usable.is_empty() {
+        return None;
+    }
+    let distinct = |idx_from_end: usize| -> usize {
+        let mut seen: Vec<&str> = Vec::new();
+        for path in &usable {
+            if let Some(fp) = path.get(path.len() - 1 - idx_from_end) {
+                if !seen.contains(&fp.as_str()) {
+                    seen.push(fp.as_str());
+                }
+            }
+        }
+        seen.len()
+    };
+    let exits = distinct(0) as f64 / usable.len() as f64;
+    let middles = distinct(1) as f64 / usable.len() as f64;
+    Some(((exits + middles) / 2.0).clamp(0.0, 1.0))
 }
 
 /// Full result record (§7.4 shape). Flight timeline is redacted (A3/T14).
@@ -358,6 +473,24 @@ pub struct VerifyRecord {
     /// A4 cut/throttle classification of the S4 transfer, when measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<lab::CutProfile>,
+    /// A25 multi-round S4 evidence (empty for pre-A25 records).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rounds: Vec<RoundRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_p50_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_p95_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throughput_p50_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throughput_p95_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter_ms: Option<u64>,
+    /// A26 circuit paths (guard..exit fingerprints) observed live.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub circuit_paths: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_diversity: Option<f64>,
     pub flight: Vec<String>,
 }
 
@@ -385,12 +518,30 @@ impl VerifyRecord {
             tor_version: None,
             pt_version: None,
             profile: None,
+            rounds: Vec::new(),
+            latency_p50_ms: None,
+            latency_p95_ms: None,
+            throughput_p50_bps: None,
+            throughput_p95_bps: None,
+            jitter_ms: None,
+            circuit_paths: Vec::new(),
+            path_diversity: None,
             timestamp_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             flight: Vec::new(),
         }
+    }
+    /// Attach multi-round evidence and derive distribution stats.
+    pub fn apply_rounds(&mut self, rounds: Vec<RoundRecord>) {
+        let stats = round_stats(&rounds);
+        self.latency_p50_ms = stats.latency_p50_ms;
+        self.latency_p95_ms = stats.latency_p95_ms;
+        self.throughput_p50_bps = stats.throughput_p50_bps;
+        self.throughput_p95_bps = stats.throughput_p95_bps;
+        self.jitter_ms = stats.jitter_ms;
+        self.rounds = rounds;
     }
     pub fn log(&mut self, line: impl Into<String>) {
         if self.flight.len() < 512 {

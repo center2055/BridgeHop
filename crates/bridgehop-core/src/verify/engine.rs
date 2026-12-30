@@ -13,9 +13,9 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 use super::control::{
-    circ_event_first_hop, circuit_first_hops, fingerprint_of, link_identity, parse_bootstrap,
-    parse_control_port_file, parse_orconn, parse_socks_listener, ControlClient, LinkIdentity,
-    EVENTS_CORE, EVENTS_FULL,
+    circ_event_first_hop, circuit_first_hops, circuit_paths, fingerprint_of, link_identity,
+    parse_bootstrap, parse_circ_path, parse_control_port_file, parse_orconn, parse_socks_listener,
+    ControlClient, LinkIdentity, EVENTS_CORE, EVENTS_FULL,
 };
 use super::data::run_data_stage;
 use super::{
@@ -464,6 +464,8 @@ async fn drive_tor(
     // when circuits close before the post-bootstrap snapshot, and a
     // bootstrap stall after the link is up still records S2L.
     let mut observed_first_hops: Vec<String> = Vec::new();
+    // A26: full circuit paths observed live (CIRC BUILT events).
+    let mut observed_paths: Vec<Vec<String>> = Vec::new();
 
     if let Ok(reply) = control.getinfo("status/bootstrap-phase", io_timeout).await {
         for line in &reply.lines {
@@ -577,6 +579,11 @@ async fn drive_tor(
                             observed_first_hops.push(fp);
                         }
                     }
+                    if let Some(path) = parse_circ_path(line) {
+                        if !observed_paths.contains(&path) {
+                            observed_paths.push(path);
+                        }
+                    }
                     if line.starts_with("PT_LOG") || line.starts_with("PT_STATUS") {
                         pt_log_seen = true;
                     }
@@ -637,6 +644,11 @@ async fn drive_tor(
                 observed_first_hops.push(fp);
             }
         }
+        for path in circuit_paths(&reply.lines) {
+            if !observed_paths.contains(&path) {
+                observed_paths.push(path);
+            }
+        }
     }
     let identity = link_identity(bridge.fingerprint.as_deref(), &observed_first_hops);
     if identity == LinkIdentity::Mismatch {
@@ -693,11 +705,58 @@ async fn drive_tor(
         return Ok(());
     };
     let data_started = Instant::now();
-    match run_data_stage(socks, opts, timeouts, cancel).await {
-        Ok(outcome) => {
+    let data_result = run_data_stage(socks, opts, timeouts, cancel).await;
+    // A26: snapshot circuit paths after the data rounds too — fresh
+    // circuits per round mean fresh exits to record.
+    if let Ok(reply) = control.getinfo("circuit-status", io_timeout).await {
+        for path in circuit_paths(&reply.lines) {
+            if !observed_paths.contains(&path) {
+                observed_paths.push(path);
+            }
+        }
+    }
+    record.path_diversity = super::path_diversity_score(&observed_paths);
+    record.circuit_paths = observed_paths.clone();
+    // Attribute distinct observed exits to successful rounds in order
+    // (best-effort labelling; the path list itself is the evidence).
+    let exits: Vec<String> = {
+        let mut seen: Vec<String> = Vec::new();
+        for path in &observed_paths {
+            if let Some(exit) = path.last() {
+                if !seen.contains(exit) {
+                    seen.push(exit.clone());
+                }
+            }
+        }
+        seen
+    };
+    let attribute_exits = |rounds: &mut [super::RoundRecord]| {
+        let mut next = 0;
+        for round in rounds.iter_mut() {
+            if round.ok && round.exit_fingerprint.is_none() {
+                if let Some(exit) = exits.get(next) {
+                    round.exit_fingerprint = Some(exit.clone());
+                    next += 1;
+                }
+            }
+        }
+    };
+    match data_result {
+        Ok(mut outcome) => {
+            attribute_exits(&mut outcome.rounds);
             record.bytes = outcome.bytes;
             record.first_byte_ms = outcome.first_byte_ms;
             record.throughput_bps = outcome.throughput_bps;
+            let stats = super::round_stats(&outcome.rounds);
+            record.log(format!(
+                "A25 rounds {}/{} ok, latency p50={:?} p95={:?}, path_diversity={:?}",
+                stats.rounds_ok,
+                stats.rounds_total,
+                stats.latency_p50_ms,
+                stats.latency_p95_ms,
+                record.path_diversity
+            ));
+            record.apply_rounds(outcome.rounds);
             if let Some(profile) = &outcome.profile {
                 record.log(format!(
                     "A4 profile {:?} at_bytes={:?}: {}",
@@ -716,7 +775,9 @@ async fn drive_tor(
                 ),
             ));
         }
-        Err(err) => {
+        Err(mut err) => {
+            attribute_exits(&mut err.rounds);
+            record.apply_rounds(err.rounds.clone());
             let code = err.code;
             if let Some(profile) = &err.profile {
                 record.log(format!(

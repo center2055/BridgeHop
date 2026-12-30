@@ -88,11 +88,24 @@ CREATE TABLE IF NOT EXISTS verify_record (
     record_json      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_verify_bridge ON verify_record(bridge_id, network_label, ts_unix);
+
+-- v4 (A21): local on-device AI. One model row (weights + aggregate
+-- metrics only; no bridge lines, hostnames or raw IPs) plus the
+-- user's enable/disable toggle. Panic wipe deletes both.
+CREATE TABLE IF NOT EXISTS ai_model (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    model_json   TEXT NOT NULL,
+    trained_unix INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ai_settings (
+    id      INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 1
+);
 "#;
 
 /// Current schema version. Bump only by appending a [`Migration`] below;
 /// never edit a shipped migration (D11).
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// One additive, transactional schema step (D11). `apply` runs inside the
 /// single migration transaction: if any step fails, every step — including
@@ -145,6 +158,11 @@ const MIGRATIONS: &[Migration] = &[
             }
             Ok(())
         },
+    },
+    Migration {
+        to_version: 4,
+        name: "local AI model + settings (tables come from SCHEMA)",
+        apply: |_tx| Ok(()),
     },
 ];
 
@@ -351,7 +369,8 @@ impl Store {
     pub fn clear(&mut self) -> Result<()> {
         self.conn.execute_batch(
             "DELETE FROM verify_record; DELETE FROM scan_result; \
-             DELETE FROM scan_run; DELETE FROM bridge;",
+             DELETE FROM scan_run; DELETE FROM bridge; \
+             DELETE FROM ai_model; DELETE FROM ai_settings;",
         )?;
         Ok(())
     }
@@ -807,6 +826,99 @@ impl Store {
     /// bound then lowest latency. Only bridges with at least one real success
     /// are listed; the rate itself counts every eligible probe (D1). A probe
     /// whose deep check failed is a failure, not a success (D3).
+    /// Local AI toggle (A21): default ON for local-only training;
+    /// the user can disable it, which also blocks retraining.
+    pub fn ai_enabled(&self) -> Result<bool> {
+        let enabled: Option<i64> = self
+            .conn
+            .query_row("SELECT enabled FROM ai_settings WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .ok();
+        Ok(enabled.map(|v| v != 0).unwrap_or(true))
+    }
+
+    pub fn set_ai_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO ai_settings (id, enabled) VALUES (1, ?1) \
+             ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled",
+            params![enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Persist the local AI model (weights + metrics only).
+    pub fn save_ai_model(&mut self, model: &crate::verify::ai::AiModel) -> Result<()> {
+        let json = serde_json::to_string(model)
+            .map_err(|e| crate::error::Error::Other(format!("AI model does not serialize: {e}")))?;
+        self.conn.execute(
+            "INSERT INTO ai_model (id, model_json, trained_unix) VALUES (1, ?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET model_json = excluded.model_json, \
+             trained_unix = excluded.trained_unix",
+            params![json, i64::try_from(model.trained_unix).unwrap_or(i64::MAX)],
+        )?;
+        Ok(())
+    }
+
+    /// Load the stored model. A model from an incompatible format
+    /// version is refused (None), never misread.
+    pub fn load_ai_model(&self) -> Result<Option<crate::verify::ai::AiModel>> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT model_json FROM ai_model WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .ok();
+        let Some(json) = json else {
+            return Ok(None);
+        };
+        let model: crate::verify::ai::AiModel = match serde_json::from_str(&json) {
+            Ok(m) => m,
+            Err(_) => return Ok(None),
+        };
+        if model.version != crate::verify::ai::AI_MODEL_VERSION
+            || model.weights.len() != crate::verify::ai::FEATURE_NAMES.len()
+        {
+            return Ok(None);
+        }
+        Ok(Some(model))
+    }
+
+    /// Delete the stored model (disable + wipe path, A21).
+    pub fn delete_ai_model(&mut self) -> Result<()> {
+        self.conn.execute("DELETE FROM ai_model", [])?;
+        Ok(())
+    }
+
+    /// Verify history for local AI training (A21): parsed bridge +
+    /// record pairs, oldest first, capped. Unparseable lines/records
+    /// are skipped, never guessed.
+    pub fn ai_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(crate::model::Bridge, crate::verify::VerifyRecord)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT raw, record_json FROM verify_record \
+             ORDER BY ts_unix DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (raw, json) = row?;
+            let (Some(bridge), Ok(record)) = (
+                parse_bridge_line(&raw),
+                serde_json::from_str::<crate::verify::VerifyRecord>(&json),
+            ) else {
+                continue;
+            };
+            out.push((bridge, record));
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     pub fn reliability(&self, limit: usize) -> Result<Vec<Reliability>> {
         // Success = S1 pass and (no deep check or deep check passed).
         const SUCCESS: &str = "(r.reachability IN ('reachable','slow','fronted') \
@@ -1109,7 +1221,7 @@ mod tests {
     fn verify_records_quarantine_selection_and_verified_lines() {
         use crate::verify::VerifyVerdict::*;
         let mut store = Store::open_in_memory().unwrap();
-        assert_eq!(store.schema_version(), 3);
+        assert_eq!(store.schema_version(), 4);
         let bridge = parse_bridge_line(
             "obfs4 1.2.3.4:443 A7E7616C91B2FD83005B986A816EE9365F1360F4 cert=abc iat-mode=0",
         )
@@ -1282,7 +1394,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open_at(&path).unwrap();
-        assert_eq!(store.schema_version(), 3);
+        assert_eq!(store.schema_version(), 4);
         assert!(
             dir.join("bridgehop.db.bak-v2").is_file(),
             "pre-migration backup"
@@ -1294,5 +1406,42 @@ mod tests {
         assert_eq!(count, 1, "user data preserved, never dropped");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_model_persistence_toggle_and_wipe() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert!(store.ai_enabled().unwrap(), "local AI defaults on");
+        assert!(store.load_ai_model().unwrap().is_none());
+        let model = crate::verify::ai::AiModel::spec_prior(1_700_000_000);
+        store.save_ai_model(&model).unwrap();
+        let loaded = store.load_ai_model().unwrap().expect("model stored");
+        assert_eq!(loaded.weights, model.weights);
+        store.set_ai_enabled(false).unwrap();
+        assert!(!store.ai_enabled().unwrap());
+        store.delete_ai_model().unwrap();
+        assert!(store.load_ai_model().unwrap().is_none());
+        // History feeds training; panic wipe removes model + settings.
+        let bridge = parse_bridge_line(
+            "obfs4 1.2.3.4:443 A7E7616C91B2FD83005B986A816EE9365F1360F4 cert=abc iat-mode=0",
+        )
+        .unwrap();
+        let r = verify_record(
+            &bridge,
+            crate::verify::VerifyVerdict::Verified,
+            1000,
+            "s1",
+            "home",
+        );
+        store.record_verify(&bridge.raw, &r).unwrap();
+        assert_eq!(store.ai_history(10).unwrap().len(), 1);
+        store.save_ai_model(&model).unwrap();
+        store.panic_wipe().unwrap();
+        assert!(store.load_ai_model().unwrap().is_none());
+        assert!(store.ai_history(10).unwrap().is_empty());
+        assert!(
+            store.ai_enabled().unwrap(),
+            "settings wiped back to default"
+        );
     }
 }

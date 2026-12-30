@@ -5,12 +5,17 @@
     cancelScan,
     doctor,
     verifiedLines,
+    aiStatus,
+    aiTrain,
+    aiSetEnabled,
+    aiWipe,
     onVerifyProgress,
     inTauri,
     isMobile,
     type VerifyRecord,
     type DoctorReport,
-    type VerifiedLine
+    type VerifiedLine,
+    type AiStatus
   } from '$lib/ipc';
   import { t } from '$lib/i18n.svelte';
 
@@ -24,6 +29,9 @@
   let report = $state<DoctorReport | null>(null);
   let verified = $state<VerifiedLine[]>([]);
   let copied = $state(false);
+  let ai = $state<AiStatus | null>(null);
+  let rounds = $state(3);
+  let aiDynamic = $state(true);
 
   const STAGES = ['S0', 'S1', 'S2', 'S2L', 'S3', 'S4', 'S5'];
 
@@ -32,6 +40,7 @@
     try {
       report = await doctor();
       verified = await verifiedLines('');
+      ai = await aiStatus().catch(() => null);
     } catch (e) {
       error = String(e);
     }
@@ -86,9 +95,12 @@
         lines: input,
         fullScan,
         networkLabel,
-        vpn
+        vpn,
+        rounds,
+        ai: aiDynamic
       });
       verified = await verifiedLines(networkLabel);
+      ai = await aiStatus().catch(() => ai);
     } catch (e) {
       error = String(e);
     } finally {
@@ -146,6 +158,57 @@
     <p class="note">{t('verify.intelNote')}</p>
   </section>
 
+  <section class="card panel" aria-label={t('verify.aiTitle')}>
+    <h2>{t('verify.aiTitle')}</h2>
+    <p class="note">{t('verify.aiNote')}</p>
+    {#if ai}
+      <div class="result-head">
+        <span class="chip">
+          {t('verify.aiBasis')}:
+          {ai.basis === 'trained'
+            ? t('verify.aiTrained')
+            : ai.basis === 'online'
+              ? t('verify.aiOnlineBasis')
+              : t('verify.aiPrior')}
+        </span>
+        <span class="chip">{ai.sample_count} {t('verify.aiSamples')}</span>
+        <span class="chip">{ai.online_updates} {t('verify.aiOnline')}</span>
+        {#if ai.accuracy !== null}
+          <span class="chip">{t('verify.aiAccuracy')} {(ai.accuracy * 100).toFixed(0)}%</span>
+        {/if}
+        {#if ai.auc !== null}
+          <span class="chip">{t('verify.aiAuc')} {ai.auc.toFixed(2)}</span>
+        {/if}
+        <span class="chip">{t('verify.aiExploration')} {ai.exploration.toFixed(2)}</span>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <label class="check">
+          <input
+            type="checkbox"
+            checked={ai.enabled}
+            onchange={async (e) => {
+              ai = await aiSetEnabled((e.target as HTMLInputElement).checked).catch(() => ai);
+            }}
+          />
+          <span>{t('verify.aiEnabled')}</span>
+        </label>
+        <button
+          class="btn"
+          disabled={!ai.enabled}
+          onclick={async () => {
+            ai = await aiTrain().catch(() => ai);
+          }}>{t('verify.aiTrain')}</button
+        >
+        <button
+          class="btn"
+          onclick={async () => {
+            ai = await aiWipe().catch(() => ai);
+          }}>{t('verify.aiWipe')}</button
+        >
+      </div>
+    {/if}
+  </section>
+
   <section class="card panel">
     <label class="field">
       <span>{t('verify.bridgeLines')}</span>
@@ -167,6 +230,17 @@
         <span>{t('verify.vpn')}</span>
       </label>
     </div>
+    <div class="row">
+      <label class="field">
+        <span>{t('verify.aiRounds')}</span>
+        <input class="input" type="number" min="1" max="5" bind:value={rounds} />
+      </label>
+      <label class="check">
+        <input type="checkbox" bind:checked={aiDynamic} />
+        <span>{t('verify.aiDynamic')}</span>
+      </label>
+    </div>
+    <p class="note">{t('verify.aiRoundsNote')}</p>
     <label class="check warn">
       <input type="checkbox" bind:checked={fullScan} />
       <span>{t('verify.fullScan')}</span>
@@ -207,6 +281,19 @@
               </li>
             {/each}
           </ol>
+          {#if r.rounds && r.rounds.length > 0}
+            <p class="muted">
+              {t('verify.roundsSummary', {
+                ok: r.rounds.filter((x) => x.ok).length,
+                total: r.rounds.length,
+                p50: r.latency_p50_ms ?? '-',
+                p95: r.latency_p95_ms ?? '-'
+              })}
+              {#if r.path_diversity !== null && r.path_diversity !== undefined}
+                · {t('verify.pathDiversity', { score: r.path_diversity.toFixed(2) })}
+              {/if}
+            </p>
+          {/if}
           <p class="explain">{explain(r)}</p>
           {#if r.failure}<p class="mono muted">{r.failure}</p>{/if}
         </article>

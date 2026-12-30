@@ -95,6 +95,58 @@ enum Command {
     /// name, feeding §9.3 diagnosis. Needs --consent (lookups are
     /// visible to your provider and the DoH provider). JSON on stdout.
     ResolverCompare(ResolverCompareArgs),
+    /// Local on-device AI (A21): train/predict/explain/status. Pure
+    /// Rust logistic regression on YOUR verify history only; nothing
+    /// leaves the device, no cloud, no telemetry. Predictions order
+    /// candidates; they are never a verdict. JSON on stdout.
+    Ai(AiArgs),
+    /// Comparative report (A27): rank verify records only within the
+    /// same verification level, with AI prediction vs observed.
+    /// Reads verify JSON (array) from --file or stdin. JSON stdout.
+    Compare(CompareArgs),
+}
+
+#[derive(Args)]
+struct AiArgs {
+    #[command(subcommand)]
+    command: AiCommand,
+}
+
+#[derive(Subcommand)]
+enum AiCommand {
+    /// Train (or retrain) the local model from stored verify history
+    /// and persist it. Cold start (<24 usable samples or one class)
+    /// keeps the labelled spec prior.
+    Train,
+    /// Predict S4-success probability for bridge lines (--file/stdin).
+    Predict(AiPredictArgs),
+    /// Predict + top contributing features in plain words.
+    Explain(AiPredictArgs),
+    /// Model status: basis, metrics, sample count, enabled flag.
+    Status,
+    /// Enable or disable local training (--enabled true|false).
+    /// Disabling also wipes the stored model.
+    SetEnabled {
+        #[arg(long)]
+        enabled: bool,
+    },
+}
+
+#[derive(Args)]
+struct AiPredictArgs {
+    /// Read bridge lines from a file (default: stdin).
+    #[arg(short, long)]
+    file: Option<PathBuf>,
+    /// Network label for context features.
+    #[arg(long, default_value = "")]
+    network_label: String,
+}
+
+#[derive(Args)]
+struct CompareArgs {
+    /// Verify-records JSON file (default: stdin).
+    #[arg(short, long)]
+    file: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -395,6 +447,17 @@ struct VerifyArgs {
     /// spec caps, never loosens safety caps).
     #[arg(long)]
     calibrate: bool,
+    /// A25 multi-round S4: repeat the data stage this many times on
+    /// fresh circuits (default 3, max 5). More than 3 needs
+    /// --profile-consent (more data through each bridge).
+    #[arg(long, default_value_t = 3)]
+    rounds: u32,
+    /// A21 local AI ordering: active-learning selection balancing
+    /// predicted success, uncertainty and diversity inside the
+    /// safety caps. Never exceeds caps, never tests quarantined
+    /// bridges, never a verdict.
+    #[arg(long)]
+    ai: bool,
 }
 
 #[derive(Args)]
@@ -588,6 +651,8 @@ async fn main() -> ExitCode {
         Command::PackImport(args) => run_pack_import(args),
         Command::RecheckPlan(args) => run_recheck_plan(args),
         Command::ResolverCompare(args) => run_resolver_compare(args).await,
+        Command::Ai(args) => run_ai(args),
+        Command::Compare(args) => run_compare(args),
     };
     match ok {
         Ok(true) => ExitCode::SUCCESS,
@@ -1812,7 +1877,12 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
     };
     // A14 diversity selection (opt-in): spread transport/prefix/front
     // so one block cannot kill the whole candidate set.
-    let candidates: Vec<_> = if args.diverse {
+    let candidates: Vec<_> = if args.ai {
+        // A29 dynamic: full pool stays available for live re-ranking,
+        // but the number actually tested is hard-capped (<=12) by
+        // LiveOrdering; the archive is never auto-tested wholesale.
+        bridges
+    } else if args.diverse {
         let (picked, report) = bridgehop_core::verify::intelligence::select_diverse(bridges, cap);
         eprintln!(
             "diversity: {} selected, {} transports, {} prefixes, {} fronts, score {}",
@@ -1847,6 +1917,12 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
         eprintln!("profiler: {e}");
         return Ok(false);
     }
+    // A25 rounds cap + consent (data-use honesty).
+    let rounds = args.rounds.clamp(1, 5);
+    if rounds > 3 && !args.profile_consent {
+        eprintln!("--rounds above 3 downloads more through each bridge; pass --profile-consent");
+        return Ok(false);
+    }
     let opts = VerifyOptions {
         tor_path: args.tor.clone(),
         pt_path: args.pt.clone(),
@@ -1860,13 +1936,136 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
             .clone()
             .unwrap_or_else(|| format!("session-{}-{}", unix_now(), std::process::id())),
         warm_from: args.warm_from.clone(),
+        rounds,
         ..Default::default()
     };
     let cancel = CancellationToken::new();
+    // A29 dynamic live ordering: batch -> observe -> online-learn ->
+    // re-rank remaining -> adapt budgets, all inside safety caps.
+    let mut dynamic_records: Option<Vec<bridgehop_core::verify::VerifyRecord>> = None;
+    if args.ai {
+        if let Some(store_ref) = &store {
+            if store_ref.ai_enabled().unwrap_or(false) {
+                use bridgehop_core::verify::ai::{adapt_budgets, AiModel, LiveOrdering};
+                let model = store_ref
+                    .load_ai_model()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| AiModel::spec_prior(unix_now()));
+                let history = store_ref.ai_history(2000).unwrap_or_default();
+                let pool: Vec<_> = candidates
+                    .iter()
+                    .map(|b| {
+                        (
+                            b.clone(),
+                            ai_context(&history, b, &args.network_label),
+                            false,
+                        )
+                    })
+                    .collect();
+                let mut live = LiveOrdering::new(model, pool, cap, args.stop_after);
+                let mut records = Vec::new();
+                let mut recent_first_byte: Vec<u64> = Vec::new();
+                let mut recent_failures = 0usize;
+                loop {
+                    let base = bridgehop_core::verify::Timeouts::for_transport(
+                        &bridgehop_core::Transport::Obfs4,
+                    );
+                    let ceiling = bridgehop_core::verify::Timeouts::for_transport(
+                        &bridgehop_core::Transport::Snowflake,
+                    );
+                    let budgets = adapt_budgets(
+                        &base,
+                        &ceiling,
+                        args.workers,
+                        &recent_first_byte,
+                        recent_failures,
+                        records.len(),
+                    );
+                    eprintln!(
+                        "ai dynamic: exploration={:.2} budgets: {}",
+                        live.exploration(),
+                        budgets.reason
+                    );
+                    let batch = live.next_batch(budgets.concurrency);
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let mut join = tokio::task::JoinSet::new();
+                    for bridge in batch {
+                        let mut opts = opts.clone();
+                        let b_base =
+                            bridgehop_core::verify::Timeouts::for_transport(&bridge.transport);
+                        let b_budgets = adapt_budgets(
+                            &b_base,
+                            &ceiling,
+                            args.workers,
+                            &recent_first_byte,
+                            recent_failures,
+                            records.len(),
+                        );
+                        opts.timeouts = Some(b_budgets.timeouts());
+                        let cancel = cancel.clone();
+                        join.spawn(async move {
+                            eprintln!(
+                                "verifying {} bridge {} (isolated tor, cold, ai-live)...",
+                                bridge.transport.token(),
+                                &bridge.id[..bridge.id.len().min(8)]
+                            );
+                            let record = verify_bridge(&bridge, &opts, &cancel).await;
+                            (bridge, record)
+                        });
+                    }
+                    while let Some(done) = join.join_next().await {
+                        if let Ok((bridge, record)) = done {
+                            if let Some(ms) = record.first_byte_ms {
+                                recent_first_byte.push(ms);
+                            }
+                            if !record.verdict.is_verified() {
+                                recent_failures += 1;
+                            }
+                            let reranked = live.observe(&bridge, &record);
+                            eprintln!(
+                                "ai dynamic: learned from {} (verdict {}); next up: {}",
+                                &bridge.id[..bridge.id.len().min(8)],
+                                record.verdict.label(),
+                                reranked
+                                    .iter()
+                                    .take(3)
+                                    .map(|id| id[..id.len().min(8)].to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                            records.push(record);
+                        }
+                    }
+                    if args.jitter_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(args.jitter_ms / 2)).await;
+                    }
+                }
+                // Persist the online-updated model immediately.
+                if let Some(store_mut) = &mut store {
+                    let _ = store_mut.save_ai_model(&live.model);
+                }
+                dynamic_records = Some(records);
+            } else {
+                eprintln!("ai: disabled; using ranked order");
+            }
+        } else {
+            eprintln!("ai: no store; using ranked order");
+        }
+    }
     let semaphore = Arc::new(tokio::sync::Semaphore::new(args.workers.clamp(1, 8)));
     let verified = Arc::new(AtomicUsize::new(0));
     let mut join = tokio::task::JoinSet::new();
-    for (i, bridge) in candidates.into_iter().enumerate() {
+    let static_candidates: Vec<_> = if dynamic_records.is_some() {
+        Vec::new()
+    } else if args.ai {
+        candidates.into_iter().take(cap).collect()
+    } else {
+        candidates
+    };
+    for (i, bridge) in static_candidates.into_iter().enumerate() {
         let mut opts = opts.clone();
         if args.calibrate {
             // A13: per-transport calibrated timeouts, capped by spec.
@@ -1915,7 +2114,7 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
             Some(record)
         });
     }
-    let mut records = Vec::new();
+    let mut records = dynamic_records.unwrap_or_default();
     while let Some(done) = join.join_next().await {
         if let Ok(Some(record)) = done {
             records.push(record);
@@ -1938,8 +2137,16 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
                 if let Err(e) = store.record_verify(raw, record) {
                     eprintln!("warning: could not record verify result: {e}");
                 }
+                // A29: online learning after EVERY result, automatic.
+                ai_online_learn(store, raw, record);
             }
         }
+    }
+    // A21 auto-retrain: when local AI is enabled and drift says the
+    // model is stale (or none exists yet with enough samples),
+    // retrain on-device. Labelled on stderr; never uploads anything.
+    if let Some(store) = &mut store {
+        ai_maybe_retrain(store);
     }
     if let Some(dir) = &args.flight_out {
         std::fs::create_dir_all(dir)?;
@@ -1983,6 +2190,307 @@ async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
         records.len()
     );
     Ok(verified_count > 0)
+}
+
+/// Feature context from stored history for one candidate (A21).
+fn ai_context(
+    history: &[(bridgehop_core::Bridge, bridgehop_core::verify::VerifyRecord)],
+    bridge: &bridgehop_core::Bridge,
+    network_label: &str,
+) -> bridgehop_core::verify::ai::FeatureContext {
+    let mut ctx = bridgehop_core::verify::ai::FeatureContext {
+        network_match: false,
+        hour_of_day: ((unix_now() / 3600) % 24) as f64,
+        network_label: network_label.to_string(),
+        ..Default::default()
+    };
+    let mut latency_sum = 0.0;
+    let mut latency_n = 0u32;
+    let mut throughput_sum = 0.0;
+    let mut throughput_n = 0u32;
+    for (past_bridge, record) in history {
+        if past_bridge.id != bridge.id {
+            continue;
+        }
+        if record.verdict == bridgehop_core::verify::VerifyVerdict::Cancelled
+            || !record.representative
+        {
+            continue;
+        }
+        ctx.past_attempts += 1;
+        if record.verdict.is_verified() {
+            ctx.past_successes += 1;
+        }
+        if record.bootstrap_percent >= 100 {
+            ctx.past_bootstraps += 1;
+        }
+        if record.network_label == network_label && !network_label.is_empty() {
+            ctx.network_match = true;
+        }
+        if let Some(ms) = record.latency_p50_ms.or(record.first_byte_ms) {
+            latency_sum += ms as f64;
+            latency_n += 1;
+        }
+        if let Some(bps) = record.throughput_bps {
+            throughput_sum += bps as f64;
+            throughput_n += 1;
+        }
+        let age_hours = unix_now().saturating_sub(record.timestamp_unix) as f64 / 3600.0;
+        if ctx.age_hours == 0.0 || age_hours < ctx.age_hours {
+            ctx.age_hours = age_hours;
+        }
+    }
+    if latency_n > 0 {
+        ctx.past_latency_ms = Some(latency_sum / latency_n as f64);
+    }
+    if throughput_n > 0 {
+        ctx.past_throughput_bps = Some(throughput_sum / throughput_n as f64);
+    }
+    ctx
+}
+
+/// A29 online learning after every verify result: one incremental
+/// update, persisted immediately. No manual retrain, nothing leaves
+/// the device. Disabled AI learns nothing.
+fn ai_online_learn(store: &mut Store, raw: &str, record: &bridgehop_core::verify::VerifyRecord) {
+    use bridgehop_core::verify::ai::{
+        extract_features, online_update, sample_label, AiModel, AiSample, FeatureContext,
+    };
+    if !store.ai_enabled().unwrap_or(false) {
+        return;
+    }
+    let Some(label) = sample_label(record) else {
+        return;
+    };
+    let Some(bridge) = bridgehop_core::parse_bridge_line(raw) else {
+        return;
+    };
+    let mut model = store
+        .load_ai_model()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| AiModel::spec_prior(unix_now()));
+    let ctx = FeatureContext {
+        network_label: record.network_label.clone(),
+        hour_of_day: ((record.timestamp_unix / 3600) % 24) as f64,
+        ..Default::default()
+    };
+    let sample = AiSample {
+        bridge_id: bridge.id.clone(),
+        transport: bridge.transport.token().to_string(),
+        network_label: record.network_label.clone(),
+        timestamp_unix: record.timestamp_unix,
+        features: extract_features(&bridge, &ctx),
+        label,
+    };
+    online_update(&mut model, &sample);
+    if store.save_ai_model(&model).is_ok() {
+        eprintln!(
+            "ai: online update #{} (basis={}, samples={})",
+            model.online_updates, model.basis, model.sample_count
+        );
+    }
+}
+
+/// A21: retrain when enabled and (no trained model yet with enough
+/// samples, or drift detected). On-device only.
+fn ai_maybe_retrain(store: &mut Store) {
+    use bridgehop_core::verify::ai::{build_samples, drift_report};
+    if !store.ai_enabled().unwrap_or(false) {
+        return;
+    }
+    let history = match store.ai_history(5000) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    let samples = build_samples(&history, 0.5);
+    let existing = store.load_ai_model().ok().flatten();
+    let should = match &existing {
+        None => samples.len() >= bridgehop_core::verify::ai::AI_MIN_SAMPLES,
+        Some(model) if model.basis != "trained" => {
+            samples.len() >= bridgehop_core::verify::ai::AI_MIN_SAMPLES
+        }
+        Some(model) => drift_report(model, &samples, 60).needs_retrain,
+    };
+    if should {
+        // A29: candidate refresh is adopted only if it does not
+        // score worse on recent samples; otherwise rolled back.
+        let current =
+            existing.unwrap_or_else(|| bridgehop_core::verify::ai::AiModel::spec_prior(unix_now()));
+        let (model, action) =
+            bridgehop_core::verify::ai::refresh_or_rollback(&current, &samples, unix_now());
+        if store.save_ai_model(&model).is_ok() {
+            eprintln!(
+                "ai: {action} (basis={}, samples={}); no data left the device",
+                model.basis, model.sample_count
+            );
+        }
+    }
+}
+
+fn run_ai(args: AiArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::ai::{build_samples, drift_report, train, TrainConfig};
+    let mut store = Store::open().map_err(io::Error::other)?;
+    match args.command {
+        AiCommand::Train => {
+            if !store.ai_enabled().map_err(io::Error::other)? {
+                eprintln!(
+                    "local AI is disabled; enable with: bridgehop ai set-enabled --enabled true"
+                );
+                return Ok(false);
+            }
+            let history = store.ai_history(5000).map_err(io::Error::other)?;
+            let samples = build_samples(&history, 0.5);
+            let model = train(&samples, &TrainConfig::default(), unix_now());
+            store.save_ai_model(&model).map_err(io::Error::other)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "basis": model.basis,
+                    "sample_count": model.sample_count,
+                    "positive_count": model.positive_count,
+                    "metrics": model.metrics,
+                    "trained_unix": model.trained_unix,
+                    "note": "trained on-device on your verify history only; nothing left the device",
+                })
+            );
+            Ok(true)
+        }
+        AiCommand::Status => {
+            let enabled = store.ai_enabled().map_err(io::Error::other)?;
+            let model = store.load_ai_model().map_err(io::Error::other)?;
+            let history = store.ai_history(5000).map_err(io::Error::other)?;
+            let samples = build_samples(&history, 0.5);
+            let drift = model.as_ref().map(|m| drift_report(m, &samples, 60));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "enabled": enabled,
+                    "basis": model.as_ref().map(|m| m.basis.clone()).unwrap_or_else(|| "spec_prior".into()),
+                    "sample_count": samples.len(),
+                    "model_sample_count": model.as_ref().map(|m| m.sample_count),
+                    "metrics": model.as_ref().and_then(|m| m.metrics.clone()),
+                    "trained_unix": model.as_ref().map(|m| m.trained_unix),
+                    "drift": drift,
+                    "note": "local on-device model; predictions order candidates, never a verdict",
+                })
+            );
+            Ok(true)
+        }
+        AiCommand::SetEnabled { enabled } => {
+            store.set_ai_enabled(enabled).map_err(io::Error::other)?;
+            if !enabled {
+                store.delete_ai_model().map_err(io::Error::other)?;
+            }
+            println!(
+                "{}",
+                serde_json::json!({ "enabled": enabled, "model_wiped": !enabled })
+            );
+            Ok(true)
+        }
+        AiCommand::Predict(predict_args) => ai_predict(&store, &predict_args, false),
+        AiCommand::Explain(predict_args) => ai_predict(&store, &predict_args, true),
+    }
+}
+
+fn ai_predict(store: &Store, args: &AiPredictArgs, explain: bool) -> io::Result<bool> {
+    use bridgehop_core::verify::ai::{feature_plain_words, AiModel};
+    let input = if let Some(path) = &args.file {
+        std::fs::read_to_string(path)?
+    } else {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        buf
+    };
+    let bridges = parse_bridge_lines(input.lines());
+    if bridges.is_empty() {
+        eprintln!("no bridge lines found in input");
+        return Ok(false);
+    }
+    let model = store
+        .load_ai_model()
+        .map_err(io::Error::other)?
+        .unwrap_or_else(|| AiModel::spec_prior(unix_now()));
+    let history = store.ai_history(2000).map_err(io::Error::other)?;
+    let mut rows: Vec<serde_json::Value> = bridges
+        .iter()
+        .map(|bridge| {
+            let prediction =
+                model.predict(bridge, &ai_context(&history, bridge, &args.network_label));
+            let mut row = serde_json::json!({
+                "bridge_id": prediction.bridge_id,
+                "transport": bridge.transport.token(),
+                "probability": prediction.probability,
+                "interval": [prediction.interval_low, prediction.interval_high],
+                "uncertainty": prediction.uncertainty,
+                "basis": prediction.basis,
+            });
+            if explain {
+                row["top_features"] = serde_json::json!(prediction
+                    .top_features
+                    .iter()
+                    .map(|f| serde_json::json!({
+                        "feature": f.feature,
+                        "contribution": f.contribution,
+                        "plain_words": feature_plain_words(&f.feature),
+                    }))
+                    .collect::<Vec<_>>());
+            }
+            row
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b["probability"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["probability"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    println!(
+        "{}",
+        serde_json::json!({
+            "basis": model.basis,
+            "note": "predicted S4 success probability from local history; ordering only, never a verdict",
+            "predictions": rows,
+        })
+    );
+    Ok(true)
+}
+
+fn run_compare(args: CompareArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::ai::compare_records;
+    let input = if let Some(path) = &args.file {
+        std::fs::read_to_string(path)?
+    } else {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        buf
+    };
+    let records: Vec<bridgehop_core::verify::VerifyRecord> =
+        serde_json::from_str(&input).map_err(io::Error::other)?;
+    // AI prediction vs observed, when a local model exists.
+    let mut predictions = std::collections::BTreeMap::new();
+    if let Ok(store) = Store::open() {
+        if let Ok(Some(model)) = store.load_ai_model() {
+            let history = store.ai_history(2000).unwrap_or_default();
+            for record in &records {
+                if let Some((bridge, _)) = history.iter().find(|(b, _)| b.id == record.bridge_id) {
+                    let p =
+                        model.predict(bridge, &ai_context(&history, bridge, &record.network_label));
+                    predictions.insert(record.bridge_id.clone(), p.probability);
+                }
+            }
+        }
+    }
+    let rows = compare_records(&records, &predictions);
+    println!(
+        "{}",
+        serde_json::json!({
+            "note": "ranked only within equal verification level; a BOOTSTRAPPED bridge never outranks VERIFIED",
+            "rows": rows,
+        })
+    );
+    Ok(!rows.is_empty())
 }
 
 fn print_table_header() {

@@ -103,7 +103,11 @@ pub fn run() {
             commands::open_pt_dir,
             commands::start_verify,
             commands::doctor,
-            commands::verified_lines
+            commands::verified_lines,
+            commands::ai_status,
+            commands::ai_train,
+            commands::ai_set_enabled,
+            commands::ai_wipe
         ])
         .run(tauri::generate_context!())
         .expect("error while running BridgeHop");

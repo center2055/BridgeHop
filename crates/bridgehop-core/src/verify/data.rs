@@ -408,117 +408,214 @@ pub struct DataStageOutcome {
     pub attempts: u32,
     /// A4 classification of the payload transfer (hypothesis, §9.3).
     pub profile: Option<CutProfile>,
+    /// A25 per-round evidence (one entry even for a single round).
+    pub rounds: Vec<super::RoundRecord>,
 }
 
-/// S4 failure with the A4 profile of the failed transfer attached, so a
-/// stall/reset classification survives into the record (A4).
+/// S4 failure with the A4 profile and per-round evidence attached, so
+/// a stall/reset classification survives into the record (A4/A25).
 #[derive(Debug, Clone)]
 pub struct DataStageError {
     pub code: FailureCode,
     pub profile: Option<CutProfile>,
+    pub rounds: Vec<super::RoundRecord>,
+}
+
+fn profile_class_label(profile: &Option<CutProfile>) -> Option<String> {
+    profile.as_ref().map(|p| {
+        serde_json::to_value(p.class)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{:?}", p.class))
+    })
 }
 
 /// S4: confirm Tor use, then download the payload; one retry on a new
 /// circuit (fresh credentials) against the fallback target (§7.3).
+/// With `opts.rounds > 1` (A25) the whole check+payload+HTTP probe
+/// repeats on fresh circuits; VERIFIED needs at least one full round
+/// of real data, and every round is recorded either way.
 pub async fn run_data_stage(
     socks: SocketAddr,
     opts: &VerifyOptions,
     timeouts: &Timeouts,
     cancel: &CancellationToken,
-) -> Result<DataStageOutcome, DataStageError> {
+) -> Result<DataStageOutcome, Box<DataStageError>> {
+    let rounds_wanted = opts.rounds.clamp(1, 10);
     let mut outcome = DataStageOutcome::default();
-    // Tor-use confirmation (best effort: a check-endpoint failure alone
-    // does not fail S4 if payload bytes flow, but IsTor=false does).
-    if let Ok(check) = fetch_via_tor(socks, &opts.check_url, 65536, timeouts, cancel).await {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&check.body) {
-            outcome.is_tor = v.get("IsTor").and_then(|x| x.as_bool());
-        }
-    }
-    if outcome.is_tor == Some(false) {
-        return Err(DataStageError {
-            code: FailureCode::CircuitFailed,
-            profile: None,
-        });
-    }
     let mut last_err = FailureCode::CircuitFailed;
-    for (attempt, url) in [&opts.payload_url, &opts.fallback_url].iter().enumerate() {
-        outcome.attempts = attempt as u32 + 1;
-        let (result, mut trace) =
-            fetch_via_tor_traced(socks, url, opts.payload_bytes, timeouts, cancel).await;
-        match result {
-            Ok(fetch) if fetch.status == 200 && fetch.bytes > 0 => {
-                outcome.bytes = fetch.bytes;
-                outcome.first_byte_ms = fetch.first_byte_ms;
-                outcome.throughput_bps =
-                    Some(fetch.bytes.saturating_mul(1000) / fetch.duration_ms.max(1));
-                // A4 soak (consented, capped by the caller): keep
-                // transferring payload chunks until the soak deadline;
-                // the aggregate curve is what gets classified, so a
-                // delayed cut minutes in still shows its byte offset.
-                if !opts.soak.is_zero() {
-                    let soak_started = Instant::now();
-                    let mut total = fetch.bytes;
-                    while soak_started.elapsed() < opts.soak && !cancel.is_cancelled() {
-                        let (chunk_result, chunk_trace) =
-                            fetch_via_tor_traced(socks, url, opts.payload_bytes, timeouts, cancel)
-                                .await;
-                        let offset_ms =
-                            soak_started.elapsed().as_millis() as u64 + fetch.duration_ms;
-                        for sample in &chunk_trace.samples {
-                            trace.samples.push(TransferSample {
-                                elapsed_ms: offset_ms + sample.elapsed_ms,
-                                bytes: total + sample.bytes,
-                            });
-                        }
-                        match chunk_result {
-                            Ok(chunk) if chunk.bytes > 0 => {
-                                total += chunk.bytes;
-                                trace.expected_bytes = total;
-                            }
-                            Ok(_) => {
-                                trace.end = TransferEnd::Reset;
-                                break;
-                            }
-                            Err(FailureCode::Cancelled) => {
-                                trace.end = TransferEnd::Cancelled;
-                                break;
-                            }
-                            Err(_) => {
-                                trace.end = chunk_trace.end;
-                                break;
-                            }
-                        }
-                    }
-                    if trace.end == TransferEnd::Completed {
-                        trace.expected_bytes = total;
-                    }
-                    outcome.bytes = total;
-                }
-                outcome.profile = Some(classify_transfer(&trace));
-                return Ok(outcome);
-            }
-            Ok(fetch) => {
-                outcome.profile = Some(classify_transfer(&trace));
-                last_err = if fetch.bytes == 0 {
-                    FailureCode::DataStall { bytes: 0 }
-                } else {
-                    FailureCode::CircuitFailed
-                };
-            }
-            Err(e) => {
-                outcome.profile = Some(classify_transfer(&trace));
-                if e == FailureCode::Cancelled {
-                    return Err(DataStageError {
-                        code: e,
-                        profile: outcome.profile.clone(),
-                    });
-                }
-                last_err = e;
+    for round_no in 1..=rounds_wanted {
+        if cancel.is_cancelled() {
+            return Err(Box::new(DataStageError {
+                code: FailureCode::Cancelled,
+                profile: outcome.profile.clone(),
+                rounds: outcome.rounds,
+            }));
+        }
+        let round_started = Instant::now();
+        let mut round = super::RoundRecord {
+            round: round_no,
+            ok: false,
+            is_tor: None,
+            bytes: 0,
+            first_byte_ms: None,
+            duration_ms: 0,
+            throughput_bps: None,
+            exit_fingerprint: None,
+            dns_through_tor: false,
+            https_status: None,
+            http_status: None,
+            failure: None,
+            profile_class: None,
+        };
+        // Tor-use confirmation (best effort: a check-endpoint failure
+        // alone does not fail S4 if payload bytes flow, but
+        // IsTor=false does — captive portal / not actually Tor).
+        // The hostname travels inside SOCKS, so an answer at all is
+        // DNS-through-Tor evidence (T8).
+        if let Ok(check) = fetch_via_tor(socks, &opts.check_url, 65536, timeouts, cancel).await {
+            round.dns_through_tor = true;
+            round.https_status = Some(check.status);
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&check.body) {
+                round.is_tor = v.get("IsTor").and_then(|x| x.as_bool());
             }
         }
+        if round.is_tor == Some(false) {
+            round.failure = Some(FailureCode::CircuitFailed.code());
+            round.duration_ms = round_started.elapsed().as_millis() as u64;
+            outcome.rounds.push(round);
+            return Err(Box::new(DataStageError {
+                code: FailureCode::CircuitFailed,
+                profile: outcome.profile.clone(),
+                rounds: outcome.rounds,
+            }));
+        }
+        if outcome.is_tor.is_none() {
+            outcome.is_tor = round.is_tor;
+        }
+        let mut round_profile: Option<CutProfile> = None;
+        for (attempt, url) in [&opts.payload_url, &opts.fallback_url].iter().enumerate() {
+            outcome.attempts += 1;
+            let _ = attempt;
+            let (result, mut trace) =
+                fetch_via_tor_traced(socks, url, opts.payload_bytes, timeouts, cancel).await;
+            match result {
+                Ok(fetch) if fetch.status == 200 && fetch.bytes > 0 => {
+                    round.ok = true;
+                    round.bytes = fetch.bytes;
+                    round.first_byte_ms = fetch.first_byte_ms;
+                    round.https_status = Some(fetch.status);
+                    round.throughput_bps =
+                        Some(fetch.bytes.saturating_mul(1000) / fetch.duration_ms.max(1));
+                    // A4 soak (consented, capped by the caller) runs in
+                    // the first successful round only, so multi-round
+                    // data use stays bounded and predictable.
+                    if round_no == 1 && !opts.soak.is_zero() {
+                        let soak_started = Instant::now();
+                        let mut total = fetch.bytes;
+                        while soak_started.elapsed() < opts.soak && !cancel.is_cancelled() {
+                            let (chunk_result, chunk_trace) = fetch_via_tor_traced(
+                                socks,
+                                url,
+                                opts.payload_bytes,
+                                timeouts,
+                                cancel,
+                            )
+                            .await;
+                            let offset_ms =
+                                soak_started.elapsed().as_millis() as u64 + fetch.duration_ms;
+                            for sample in &chunk_trace.samples {
+                                trace.samples.push(TransferSample {
+                                    elapsed_ms: offset_ms + sample.elapsed_ms,
+                                    bytes: total + sample.bytes,
+                                });
+                            }
+                            match chunk_result {
+                                Ok(chunk) if chunk.bytes > 0 => {
+                                    total += chunk.bytes;
+                                    trace.expected_bytes = total;
+                                }
+                                Ok(_) => {
+                                    trace.end = TransferEnd::Reset;
+                                    break;
+                                }
+                                Err(FailureCode::Cancelled) => {
+                                    trace.end = TransferEnd::Cancelled;
+                                    break;
+                                }
+                                Err(_) => {
+                                    trace.end = chunk_trace.end;
+                                    break;
+                                }
+                            }
+                        }
+                        if trace.end == TransferEnd::Completed {
+                            trace.expected_bytes = total;
+                        }
+                        round.bytes = total;
+                    }
+                    round_profile = Some(classify_transfer(&trace));
+                    break;
+                }
+                Ok(fetch) => {
+                    round.https_status = Some(fetch.status);
+                    round_profile = Some(classify_transfer(&trace));
+                    last_err = if fetch.bytes == 0 {
+                        FailureCode::DataStall { bytes: 0 }
+                    } else {
+                        FailureCode::CircuitFailed
+                    };
+                }
+                Err(e) => {
+                    round_profile = Some(classify_transfer(&trace));
+                    if e == FailureCode::Cancelled {
+                        round.failure = Some(e.code());
+                        round.profile_class = profile_class_label(&round_profile);
+                        round.duration_ms = round_started.elapsed().as_millis() as u64;
+                        outcome.rounds.push(round);
+                        return Err(Box::new(DataStageError {
+                            code: e,
+                            profile: round_profile,
+                            rounds: outcome.rounds,
+                        }));
+                    }
+                    last_err = e;
+                }
+            }
+        }
+        // Plain-HTTP probe (evidence only): a round that moved HTTPS
+        // payload is not failed by the HTTP target, and an HTTP
+        // success never substitutes for the HTTPS payload.
+        if round.ok && !opts.http_check_url.is_empty() {
+            if let Ok(http) =
+                fetch_via_tor(socks, &opts.http_check_url, 65536, timeouts, cancel).await
+            {
+                round.http_status = Some(http.status);
+            }
+        }
+        if !round.ok {
+            round.failure = Some(last_err.code());
+        }
+        round.profile_class = profile_class_label(&round_profile);
+        if outcome.profile.is_none() || round.ok {
+            outcome.profile = round_profile;
+        }
+        round.duration_ms = round_started.elapsed().as_millis() as u64;
+        outcome.bytes = outcome.bytes.saturating_add(round.bytes);
+        if outcome.first_byte_ms.is_none() {
+            outcome.first_byte_ms = round.first_byte_ms;
+        }
+        outcome.rounds.push(round);
     }
-    Err(DataStageError {
-        code: last_err,
-        profile: outcome.profile,
-    })
+    let stats = super::round_stats(&outcome.rounds);
+    outcome.throughput_bps = stats.throughput_p50_bps;
+    if stats.rounds_ok > 0 {
+        Ok(outcome)
+    } else {
+        Err(Box::new(DataStageError {
+            code: last_err,
+            profile: outcome.profile.clone(),
+            rounds: outcome.rounds,
+        }))
+    }
 }

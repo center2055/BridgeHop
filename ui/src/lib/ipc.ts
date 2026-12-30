@@ -305,6 +305,28 @@ export interface VerifyRecord {
   representative: boolean;
   timestamp_unix: number;
   session_id: string;
+  rounds?: {
+    round: number;
+    ok: boolean;
+    is_tor: boolean | null;
+    bytes: number;
+    first_byte_ms: number | null;
+    duration_ms: number;
+    throughput_bps: number | null;
+    exit_fingerprint: string | null;
+    dns_through_tor: boolean;
+    https_status: number | null;
+    http_status: number | null;
+    failure: string | null;
+    profile_class: string | null;
+  }[];
+  latency_p50_ms?: number | null;
+  latency_p95_ms?: number | null;
+  throughput_p50_bps?: number | null;
+  throughput_p95_bps?: number | null;
+  jitter_ms?: number | null;
+  circuit_paths?: string[][];
+  path_diversity?: number | null;
   profile?: {
     class: string;
     at_bytes: number | null;
@@ -343,15 +365,49 @@ export async function startVerify(request: {
   fullScan?: boolean;
   networkLabel?: string;
   vpn?: boolean;
+  rounds?: number;
+  ai?: boolean;
 }): Promise<VerifyRecord[]> {
   return invoke<VerifyRecord[]>('start_verify', {
     request: {
       lines: request.lines,
       full_scan: request.fullScan ?? false,
       network_label: request.networkLabel ?? '',
-      vpn: request.vpn ?? false
+      vpn: request.vpn ?? false,
+      rounds: request.rounds ?? 3,
+      ai: request.ai ?? true
     }
   });
+}
+
+/** Local on-device AI status (A21/A29). Nothing leaves the device. */
+export interface AiStatus {
+  enabled: boolean;
+  basis: string;
+  sample_count: number;
+  online_updates: number;
+  accuracy: number | null;
+  auc: number | null;
+  calibration_error: number | null;
+  trained_unix: number | null;
+  exploration: number;
+  drift_needs_retrain: boolean;
+}
+
+export async function aiStatus(): Promise<AiStatus> {
+  return invoke<AiStatus>('ai_status');
+}
+
+export async function aiTrain(): Promise<AiStatus> {
+  return invoke<AiStatus>('ai_train');
+}
+
+export async function aiSetEnabled(enabled: boolean): Promise<AiStatus> {
+  return invoke<AiStatus>('ai_set_enabled', { enabled });
+}
+
+export async function aiWipe(): Promise<AiStatus> {
+  return invoke<AiStatus>('ai_wipe');
 }
 
 export async function doctor(): Promise<DoctorReport> {

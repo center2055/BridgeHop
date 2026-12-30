@@ -369,6 +369,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sim_multi_round_s4_records_each_round() {
+        // A25 SIMULATED: 3 rounds over fresh SOCKS credentials; each
+        // round does check (IsTor) + payload + plain-HTTP probe.
+        let socks = fake_socks(|mut s, host| async move {
+            read_request(&mut s).await;
+            let body: &[u8] = if host.contains("check") {
+                br#"{"IsTor":true,"IP":"185.220.101.1"}"#
+            } else if host.contains("plain") {
+                b"http-ok"
+            } else {
+                b"payload-bytes-0123456789"
+            };
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(body).await;
+        })
+        .await;
+        let opts = VerifyOptions {
+            check_url: "http://check.example/api/ip".into(),
+            payload_url: "http://payload.example/file".into(),
+            fallback_url: "http://payload.example/file".into(),
+            http_check_url: "http://plain.example/http-probe".into(),
+            payload_bytes: 1024,
+            rounds: 3,
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let out = run_data_stage(socks, &opts, &short_timeouts(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(out.rounds.len(), 3);
+        assert!(out.rounds.iter().all(|r| r.ok && r.dns_through_tor));
+        assert!(out.rounds.iter().all(|r| r.is_tor == Some(true)));
+        assert!(out.rounds.iter().all(|r| r.http_status == Some(200)));
+        assert!(out.rounds.iter().all(|r| r.profile_class.is_some()));
+        let stats = super::super::round_stats(&out.rounds);
+        assert_eq!(stats.rounds_ok, 3);
+        assert!(stats.latency_p50_ms.is_some() && stats.throughput_p95_bps.is_some());
+        // Path diversity: distinct exits/middles over total.
+        let g = "A".repeat(40);
+        let paths = vec![
+            vec![g.clone(), "B".repeat(40), "C".repeat(40)],
+            vec![g.clone(), "D".repeat(40), "E".repeat(40)],
+            vec![g, "B".repeat(40), "C".repeat(40)],
+        ];
+        let score = super::super::path_diversity_score(&paths).unwrap();
+        assert!(score > 0.6 && score < 0.7, "{score}");
+        assert_eq!(super::super::path_diversity_score(&[]), None);
+    }
+
+    #[tokio::test]
     async fn trap_captive_portal_is_tor_false() {
         // Captive portal answers everything; check endpoint says IsTor=false
         // (or returns a login page) => S4 must fail, never verify.

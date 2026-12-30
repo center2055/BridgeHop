@@ -6,15 +6,15 @@ into this single table; history is in git log + `PROGRESS.md`. Statuses:
 unverified/owner-apply), **NOT-PRESENT**, **UNVERIFIED**, **HARDWARE-PENDING**.
 Nothing is labelled VERIFIED for a bridge without S4 data evidence.
 
-## Final counts (94 IDs, incl. A13–A20 intelligence)
+## Final counts (103 IDs, incl. A21–A29 local AI + most-real testing)
 
 | Status | Count | % |
 |---|---|---|
-| FIXED | 72 | 76.6% |
-| PARTIAL | 18 | 19.1% |
-| NOT-PRESENT | 1 | 1.1% |
-| UNVERIFIED | 2 | 2.1% |
-| HARDWARE-PENDING | 1 | 1.1% |
+| FIXED | 81 | 78.6% |
+| PARTIAL | 18 | 17.5% |
+| NOT-PRESENT | 1 | 1.0% |
+| UNVERIFIED | 2 | 1.9% |
+| HARDWARE-PENDING | 1 | 1.0% |
 
 All PARTIAL/UNVERIFIED rows below name the exact remaining blocker; every
 feasible code item in the spec is implemented. Remaining blockers are
@@ -84,7 +84,7 @@ external: owner workflow-apply, live-network S4, phone/Iran, Arti upstream.
 | S4 | PARTIAL | data stage implemented, simulator/trap/hermetic evidence; live S4 UNVERIFIED (G7) |
 | S5 | FIXED | STABLE = S4 re-pass ≥10min, later session, same network |
 
-## Advanced A1–A20
+## Advanced A1–A29
 
 | ID | Status | Evidence |
 |---|---|---|
@@ -108,6 +108,15 @@ external: owner workflow-apply, live-network S4, phone/Iran, Arti upstream.
 | A18 | FIXED | signed-pack import via file/QR base64 payload: signature, expiry, revocation list, trusted signers, verified-only line filtering, wide-sharing warnings; CLI `pack-import`; test `pack_import_expiry_revocation_trust_and_qr_round_trip` |
 | A19 | FIXED | re-check planner: opt-in, STABLE/VERIFIED due intervals, quarantine-aware, data budget, deterministic jitter, cap 12; CLI `recheck-plan` dry-run; test `recheck_planner_opt_in_quarantine_budget_jitter` |
 | A20 | FIXED | resolver comparison: system vs DoH behind trait, fake-resolver tests (SIMULATED), suspicious-answer detection feeding §9.3 diagnosis, consent-gated CLI `resolver-compare`; live DoH UNVERIFIED; test `resolver_comparison_feeds_diagnosis_and_needs_consent` |
+| A21 | FIXED | local on-device AI core (`verify/ai.rs`): 31 features, regularised logistic regression GD fixed-seed, train/val split, Platt calibration, intervals, spec-prior cold start labelled; store schema v4 additive (ai_model/ai_settings), panic-wipeable; synthetic tests AUC/accuracy/calibration/cold-start/determinism/no-leakage |
+| A22 | FIXED | explainability: top contributing features per prediction, plain words EN + UI `verify.feature.*` in 8 locales (264 keys parity) |
+| A23 | FIXED | active learning: success+uncertainty+diversity, hard cap 12, quarantined never picked; test `ai_active_learning_respects_caps_and_quarantine` |
+| A24 | FIXED | drift detection (recent vs historical log-loss) + automatic refresh with rollback if candidate scores worse recently; tests `ai_drift_detects_degradation`, `ai_refresh_rolls_back_worse_candidate` |
+| A25 | FIXED | multi-round S4 (default 3, max 5, >3 consent): fresh circuit per round, IsTor + HTTPS payload + HTTP probe, DNS-through-Tor evidence, per-round stall-profile class, p50/p95/jitter; STABLE tightened (>=2 ok and >=2/3); simulator test SIMULATED, live UNVERIFIED |
+| A26 | FIXED | circuit path recording guard/middle/exit from CIRC + circuit-status, exit attribution, path-diversity score; test `circuit_paths_parse_full_guard_middle_exit` |
+| A27 | FIXED | comparative report ranked only within equal verification level + AI prediction vs observed; CLI `compare`; test `ai_compare_ranks_only_within_level` |
+| A28 | FIXED | CLI `ai train/predict/explain/status/set-enabled` JSON; UI AI card (basis/accuracy/AUC/samples/online updates/exploration, toggle default-on local-only, retrain, wipe) 8 locales; Tauri commands ai_status/ai_train/ai_set_enabled/ai_wipe (app runtime UNVERIFIED locally, gdk) |
+| A29 | FIXED | DYNAMIC AI: online SGD update after every verify result (CLI+app, persisted), context weights per transport/hashed-network/time-bucket with shrinkage, live re-ranking during run (batches <=2), dynamic timeout/concurrency adaptation inside caps, drift refresh/rollback, exploration balance [0.10,0.60]; tests prove prediction shifts + ordering changes + caps (`ai_online_learning_shifts_predictions_after_evidence`, `ai_live_ordering_reranks_and_respects_caps`, `ai_dynamic_budgets_stay_inside_caps`) |
 
 ## Pipeline K1–K10, Termux V1–V6
 

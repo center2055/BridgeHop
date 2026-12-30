@@ -394,6 +394,37 @@ pub fn circ_event_first_hop(line: &str) -> Option<String> {
     built_first_hop(line.strip_prefix("CIRC ")?)
 }
 
+/// Full circuit path (guard..exit fingerprints) of one BUILT
+/// circuit-status / CIRC line body (A26). Non-BUILT or malformed
+/// lines yield None; a path with fewer than 2 hops is not evidence.
+pub fn parse_circ_path(line: &str) -> Option<Vec<String>> {
+    let body = line.strip_prefix("CIRC ").unwrap_or(line);
+    let mut parts = body.split_whitespace();
+    let _id = parts.next()?;
+    if parts.next() != Some("BUILT") {
+        return None;
+    }
+    let hops: Vec<String> = parts
+        .next()?
+        .split(',')
+        .filter_map(fingerprint_of)
+        .collect();
+    (hops.len() >= 2).then_some(hops)
+}
+
+/// All distinct BUILT circuit paths in GETINFO circuit-status lines.
+pub fn circuit_paths(lines: &[String]) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for line in lines {
+        if let Some(path) = parse_circ_path(line) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
 /// S2L link-identity outcome from observed first-hop fingerprints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkIdentity {
@@ -618,6 +649,26 @@ mod tests {
             Some(bridge_fp.as_str())
         );
         assert_eq!(fingerprint_of("$not-a-fingerprint~x"), None);
+    }
+
+    #[test]
+    fn circuit_paths_parse_full_guard_middle_exit() {
+        let g = "A".repeat(40);
+        let m = "B".repeat(40);
+        let e = "C".repeat(40);
+        let lines = vec![
+            format!("7 BUILT ${g}~guard,${m}~middle,${e}~exit PURPOSE=GENERAL"),
+            format!("8 LAUNCHED ${g}~guard PURPOSE=GENERAL"),
+            format!("9 BUILT ${g}~guard,${m}~middle,${e}~exit PURPOSE=GENERAL"),
+            "10 BUILT $short~x PURPOSE=GENERAL".to_string(),
+        ];
+        let paths = circuit_paths(&lines);
+        assert_eq!(paths, vec![vec![g.clone(), m, e]]);
+        assert_eq!(
+            parse_circ_path(&format!("CIRC 7 BUILT ${g}~guard,${}~exit", "D".repeat(40))),
+            Some(vec![g, "D".repeat(40)])
+        );
+        assert_eq!(parse_circ_path("CIRC 7 FAILED PURPOSE=GENERAL"), None);
     }
 
     #[test]

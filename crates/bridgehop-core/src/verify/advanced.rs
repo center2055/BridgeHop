@@ -37,6 +37,16 @@ pub fn promote_to_stable(record: &mut VerifyRecord, previous: &[PreviousVerified
     if record.verdict != VerifyVerdict::Verified {
         return false;
     }
+    // A25 tightened STABLE: a multi-round record must show repeatable
+    // data, not one lucky round — at least 2 successful rounds and a
+    // >=2/3 success rate. Single-round (legacy) records keep the
+    // classic rule below.
+    if record.rounds.len() > 1 {
+        let ok = record.rounds.iter().filter(|r| r.ok).count();
+        if ok < 2 || (ok as f64) < (2.0 / 3.0) * record.rounds.len() as f64 {
+            return false;
+        }
+    }
     let eligible = previous.iter().any(|p| {
         record.timestamp_unix >= p.timestamp_unix.saturating_add(STABLE_MIN_GAP_SECS)
             && !p.session_id.is_empty()
@@ -489,6 +499,34 @@ mod tests {
         let mut r = verified_record(5_000, "s2", "home");
         r.verdict = VerifyVerdict::Bootstrapped;
         assert!(!promote_to_stable(&mut r, &prev));
+        // A25: multi-round records need >=2 ok rounds and >=2/3 rate.
+        let round = |n: u32, ok: bool| crate::verify::RoundRecord {
+            round: n,
+            ok,
+            is_tor: Some(true),
+            bytes: 1000,
+            first_byte_ms: Some(10),
+            duration_ms: 100,
+            throughput_bps: Some(10_000),
+            exit_fingerprint: None,
+            dns_through_tor: true,
+            https_status: Some(200),
+            http_status: None,
+            failure: None,
+            profile_class: None,
+        };
+        let mut r = verified_record(5_000, "s2", "home");
+        r.rounds = vec![round(1, true), round(2, false), round(3, false)];
+        assert!(
+            !promote_to_stable(&mut r, &prev),
+            "1/3 rounds is not STABLE"
+        );
+        let mut r = verified_record(5_000, "s2", "home");
+        r.rounds = vec![round(1, true), round(2, true), round(3, false)];
+        assert!(
+            promote_to_stable(&mut r, &prev),
+            "2/3 rounds is STABLE-eligible"
+        );
     }
 
     #[test]

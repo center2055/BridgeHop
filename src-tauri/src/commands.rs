@@ -440,6 +440,21 @@ pub struct VerifyRequest {
     pub network_label: String,
     #[serde(default)]
     pub vpn: bool,
+    /// A25 multi-round S4 (default 3, clamped 1..=5).
+    #[serde(default = "default_rounds")]
+    pub rounds: u32,
+    /// A29 dynamic local-AI ordering + online learning (default on;
+    /// local only, user can disable in the AI card).
+    #[serde(default = "default_true")]
+    pub ai: bool,
+}
+
+fn default_rounds() -> u32 {
+    3
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Run isolated-Tor verification (S3+S4) over the supplied lines with
@@ -487,8 +502,8 @@ pub async fn start_verify(
         .await
         .map_err(|e| e.to_string())?
     };
-    let candidates: Vec<_> = bridges.into_iter().take(cap).collect();
-    let raw_by_id: std::collections::HashMap<String, String> = candidates
+    let candidates: Vec<_> = bridges.iter().take(cap).cloned().collect();
+    let raw_by_id: std::collections::HashMap<String, String> = bridges
         .iter()
         .map(|b| (b.id.clone(), b.raw.clone()))
         .collect();
@@ -500,12 +515,115 @@ pub async fn start_verify(
         vpn_detected: request.vpn,
         run_id: format!("verify-{}", unix_now()),
         session_id: format!("session-{}-{}", unix_now(), std::process::id()),
+        rounds: request.rounds.clamp(1, 5),
         ..Default::default()
     };
+    // A29 dynamic live ordering when AI is on: batches of <=2,
+    // online learning after each result, remaining pool re-ranked,
+    // budgets adapted inside caps. Tested count stays <= cap.
+    let ai_dynamic = request.ai
+        && Store::open()
+            .ok()
+            .and_then(|s| s.ai_enabled().ok())
+            .unwrap_or(false);
+    let mut dynamic_records: Option<Vec<bridgehop_core::verify::VerifyRecord>> = None;
+    if ai_dynamic {
+        use bridgehop_core::verify::ai::{adapt_budgets, AiModel, FeatureContext, LiveOrdering};
+        let model = Store::open()
+            .ok()
+            .and_then(|s| s.load_ai_model().ok().flatten())
+            .unwrap_or_else(|| AiModel::spec_prior(unix_now()));
+        let pool: Vec<_> = bridges
+            .iter()
+            .map(|b| {
+                (
+                    b.clone(),
+                    FeatureContext {
+                        network_label: network_label.clone(),
+                        hour_of_day: ((unix_now() / 3600) % 24) as f64,
+                        ..Default::default()
+                    },
+                    false,
+                )
+            })
+            .collect();
+        let mut live = LiveOrdering::new(model, pool, cap.min(12), if full_scan { 0 } else { 3 });
+        let mut records = Vec::new();
+        let mut recent_first_byte: Vec<u64> = Vec::new();
+        let mut recent_failures = 0usize;
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let base =
+                bridgehop_core::verify::Timeouts::for_transport(&bridgehop_core::Transport::Obfs4);
+            let ceiling = bridgehop_core::verify::Timeouts::for_transport(
+                &bridgehop_core::Transport::Snowflake,
+            );
+            let budgets = adapt_budgets(
+                &base,
+                &ceiling,
+                2,
+                &recent_first_byte,
+                recent_failures,
+                records.len(),
+            );
+            let batch = live.next_batch(budgets.concurrency);
+            if batch.is_empty() {
+                break;
+            }
+            let mut join = tokio::task::JoinSet::new();
+            for bridge in batch {
+                let mut opts = opts.clone();
+                let b_base = bridgehop_core::verify::Timeouts::for_transport(&bridge.transport);
+                opts.timeouts = Some(
+                    adapt_budgets(
+                        &b_base,
+                        &ceiling,
+                        2,
+                        &recent_first_byte,
+                        recent_failures,
+                        records.len(),
+                    )
+                    .timeouts(),
+                );
+                let cancel = cancel.clone();
+                let app = app.clone();
+                join.spawn(async move {
+                    let record = verify_bridge(&bridge, &opts, &cancel).await;
+                    let _ = app.emit("verify-progress", &record);
+                    (bridge, record)
+                });
+            }
+            while let Some(done) = join.join_next().await {
+                if let Ok((bridge, record)) = done {
+                    if let Some(ms) = record.first_byte_ms {
+                        recent_first_byte.push(ms);
+                    }
+                    if !record.verdict.is_verified() {
+                        recent_failures += 1;
+                    }
+                    live.observe(&bridge, &record);
+                    records.push(record);
+                }
+            }
+            // Persist online-updated model after every batch.
+            if let Ok(mut store) = Store::open() {
+                let _ = store.save_ai_model(&live.model);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        dynamic_records = Some(records);
+    }
     let semaphore = Arc::new(tokio::sync::Semaphore::new(2));
     let verified = Arc::new(AtomicUsize::new(0));
     let mut join = tokio::task::JoinSet::new();
-    for (i, bridge) in candidates.into_iter().enumerate() {
+    let static_candidates: Vec<_> = if dynamic_records.is_some() {
+        Vec::new()
+    } else {
+        candidates
+    };
+    for (i, bridge) in static_candidates.into_iter().enumerate() {
         let opts = opts.clone();
         let cancel = cancel.clone();
         let semaphore = semaphore.clone();
@@ -527,7 +645,7 @@ pub async fn start_verify(
             Some(record)
         });
     }
-    let mut records = Vec::new();
+    let mut records = dynamic_records.unwrap_or_default();
     while let Some(done) = join.join_next().await {
         if let Ok(Some(record)) = done {
             records.push(record);
@@ -538,7 +656,9 @@ pub async fn start_verify(
     // Persist with S5 promotion (best-effort; never fail the run).
     let mut records = records;
     let to_store = records.clone();
+    let ai_dynamic_persist = ai_dynamic;
     let promoted = tokio::task::spawn_blocking(move || {
+        let ai_dynamic = ai_dynamic_persist;
         let mut records = to_store;
         if let Ok(mut store) = Store::open() {
             for record in records.iter_mut() {
@@ -549,6 +669,11 @@ pub async fn start_verify(
                 }
                 if let Some(raw) = raw_by_id.get(&record.bridge_id) {
                     let _ = store.record_verify(raw, record);
+                    // A29 online learning after every result (the
+                    // dynamic path already learned live).
+                    if !ai_dynamic {
+                        ai_online_learn(&mut store, raw, record);
+                    }
                 }
             }
         }
@@ -631,4 +756,150 @@ mod import_report_tests {
         let r = import_report("{\"bridges\": []}");
         assert!(r.json);
     }
+}
+
+/// A29 online learning after every verify result (shared shape with
+/// the CLI): one incremental update, persisted immediately.
+fn ai_online_learn(store: &mut Store, raw: &str, record: &bridgehop_core::verify::VerifyRecord) {
+    use bridgehop_core::verify::ai::{
+        extract_features, online_update, sample_label, AiModel, AiSample, FeatureContext,
+    };
+    if !store.ai_enabled().unwrap_or(false) {
+        return;
+    }
+    let Some(label) = sample_label(record) else {
+        return;
+    };
+    let Some(bridge) = bridgehop_core::parse_bridge_line(raw) else {
+        return;
+    };
+    let mut model = store
+        .load_ai_model()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| AiModel::spec_prior(unix_now()));
+    let ctx = FeatureContext {
+        network_label: record.network_label.clone(),
+        hour_of_day: ((record.timestamp_unix / 3600) % 24) as f64,
+        ..Default::default()
+    };
+    let sample = AiSample {
+        bridge_id: bridge.id.clone(),
+        transport: bridge.transport.token().to_string(),
+        network_label: record.network_label.clone(),
+        timestamp_unix: record.timestamp_unix,
+        features: extract_features(&bridge, &ctx),
+        label,
+    };
+    online_update(&mut model, &sample);
+    let _ = store.save_ai_model(&model);
+}
+
+/// Local AI status for the Verify page card (A21/A29).
+#[derive(Debug, Clone, Serialize)]
+pub struct AiStatus {
+    pub enabled: bool,
+    pub basis: String,
+    pub sample_count: usize,
+    pub online_updates: u64,
+    pub accuracy: Option<f64>,
+    pub auc: Option<f64>,
+    pub calibration_error: Option<f64>,
+    pub trained_unix: Option<u64>,
+    pub exploration: f64,
+    pub drift_needs_retrain: bool,
+}
+
+fn ai_status_of(store: &Store) -> AiStatus {
+    use bridgehop_core::verify::ai::{build_samples, drift_report, exploration_rate};
+    let enabled = store.ai_enabled().unwrap_or(true);
+    let model = store.load_ai_model().ok().flatten();
+    let history = store.ai_history(5000).unwrap_or_default();
+    let samples = build_samples(&history, 0.5);
+    let drift = model.as_ref().map(|m| drift_report(m, &samples, 60));
+    AiStatus {
+        enabled,
+        basis: model
+            .as_ref()
+            .map(|m| m.basis.clone())
+            .unwrap_or_else(|| "spec_prior".into()),
+        sample_count: samples.len(),
+        online_updates: model.as_ref().map(|m| m.online_updates).unwrap_or(0),
+        accuracy: model
+            .as_ref()
+            .and_then(|m| m.metrics.as_ref().map(|x| x.accuracy)),
+        auc: model
+            .as_ref()
+            .and_then(|m| m.metrics.as_ref().map(|x| x.auc)),
+        calibration_error: model
+            .as_ref()
+            .and_then(|m| m.metrics.as_ref().map(|x| x.calibration_error)),
+        trained_unix: model.as_ref().map(|m| m.trained_unix),
+        exploration: model
+            .as_ref()
+            .map(|m| exploration_rate(m, drift.as_ref().and_then(|d| d.recent_accuracy)))
+            .unwrap_or(0.5),
+        drift_needs_retrain: drift.map(|d| d.needs_retrain).unwrap_or(false),
+    }
+}
+
+#[tauri::command]
+pub async fn ai_status() -> Result<AiStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        let store = Store::open().map_err(|e| e.to_string())?;
+        Ok(ai_status_of(&store))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Manual batch retrain with rollback protection (A29). Online
+/// learning already runs automatically; this is the deep refresh.
+#[tauri::command]
+pub async fn ai_train() -> Result<AiStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        use bridgehop_core::verify::ai::{build_samples, refresh_or_rollback, AiModel};
+        let mut store = Store::open().map_err(|e| e.to_string())?;
+        if !store.ai_enabled().map_err(|e| e.to_string())? {
+            return Err("local AI is disabled".to_string());
+        }
+        let history = store.ai_history(5000).map_err(|e| e.to_string())?;
+        let samples = build_samples(&history, 0.5);
+        let current = store
+            .load_ai_model()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| AiModel::spec_prior(unix_now()));
+        let (model, _action) = refresh_or_rollback(&current, &samples, unix_now());
+        store.save_ai_model(&model).map_err(|e| e.to_string())?;
+        Ok(ai_status_of(&store))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Enable/disable local AI. Disabling wipes the stored model.
+#[tauri::command]
+pub async fn ai_set_enabled(enabled: bool) -> Result<AiStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut store = Store::open().map_err(|e| e.to_string())?;
+        store.set_ai_enabled(enabled).map_err(|e| e.to_string())?;
+        if !enabled {
+            store.delete_ai_model().map_err(|e| e.to_string())?;
+        }
+        Ok(ai_status_of(&store))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Wipe the local AI model only (history untouched).
+#[tauri::command]
+pub async fn ai_wipe() -> Result<AiStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut store = Store::open().map_err(|e| e.to_string())?;
+        store.delete_ai_model().map_err(|e| e.to_string())?;
+        Ok(ai_status_of(&store))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

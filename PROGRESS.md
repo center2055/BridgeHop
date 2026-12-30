@@ -333,3 +333,31 @@ the Windows target.
   211 core + 16 CLI passed/1 live ignored. macOS green UNVERIFIED
   until parent pushes and CI reruns; annotation will name any
   remaining failing test.
+
+## Local dynamic AI + most-real testing (A21–A29, 2026-12-30)
+- Core `verify/ai.rs`: pure-Rust regularised logistic regression
+  (31 features, fixed-seed GD, train/val split, Platt calibration,
+  intervals, labelled spec-prior cold start), explainability,
+  active learning (cap 12, quarantine-safe), drift detection.
+  Store schema v4 additive (ai_model/ai_settings); panic-wipeable;
+  disable wipes model. No cloud/telemetry; predictions never verdicts.
+- DYNAMIC (owner request): online SGD update after EVERY verify
+  result (CLI + app, persisted), context weights per transport /
+  hashed network / time bucket with shrinkage, live re-ranking
+  during runs (batches <=2), dynamic timeout/concurrency adaptation
+  inside caps, drift refresh with rollback, exploration balance
+  [0.10,0.60]. Tests prove prediction shifts, ordering changes, caps.
+- Most-real testing: multi-round S4 default 3 (fresh circuit/round,
+  IsTor + HTTPS + HTTP probe, DNS-through-Tor, per-round profile
+  class, p50/p95/jitter), STABLE tightened (>=2 ok, >=2/3),
+  circuit guard/middle/exit paths + diversity, comparative report
+  within equal level only (CLI `compare`).
+- CLI `ai train/predict/explain/status/set-enabled`, `verify --ai
+  --rounds`; UI AI card + rounds/dynamic controls, 8 locales x264.
+  Tauri ai_* commands (runtime UNVERIFIED locally, gdk absent).
+- Gates: fmt 0, clippy core+cli -D warnings 0, tests 224 unit +
+  16 property passed/1 live ignored, cargo deny ok, UI locales
+  8x264 + check/build 0/0, Termux 103/103. CLI smoke: spec_prior
+  webtunnel p=0.33 vs vanilla p=0.11 with plain-words features.
+  Live S4/AI ordering UNVERIFIED (proxy egress); phone
+  HARDWARE-PENDING. TRACEABILITY 103 IDs: 81 FIXED (78.6%).
