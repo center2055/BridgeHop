@@ -7,24 +7,27 @@ change the registry and regenerate. The same registry backs the CLI
 
 Stages (SPEC §7.1): S0 parse, S1 reachability, S2 transport handshake,
 S2L Tor link, S3 bootstrap, S4 data, S5 stable. **S1 REACHABLE is not
-verification.** S2L–S5 require the isolated-Tor engine (P3), which is not
-in this build, so no transport can earn VERIFIED yet. Platform notes:
-S2 obfs4 deep verify needs the `deep-verify` feature and a real
-lyrebird/obfs4proxy binary (desktop; on Android/Termux use
-`bridgehop-termux.sh --test-bridges`, HARDWARE-PENDING). Unknown
+verification.** Since P3 the isolated-Tor engine (`bridgehop verify`) can
+earn VERIFIED, but only with an actual S4 pass: S2L/S3/S4 are `partial`
+because they need real `tor` (and `lyrebird` for PT transports) binaries
+at runtime, and a live-network S4 pass has **not** been recorded yet
+(UNVERIFIED — see docs/VERIFICATION.md). S5 is not implemented. Platform
+notes: S2 obfs4 deep verify needs the `deep-verify` feature and a real
+lyrebird/obfs4proxy binary; on Android/Termux use
+`bridgehop-termux.sh --test-bridges` (HARDWARE-PENDING). Unknown
 transports are parsed, preserved and exported, never probed.
 
 | Transport | S0 parse | S1 reachable | S2 handshake | S2L link | S3 bootstrap | S4 data | S5 stable | Highest verdict this build can earn |
 |---|---|---|---|---|---|---|---|---|
-| webtunnel | yes | yes | no | no | no | no | no | REACHABLE (not verified) |
-| obfs4 | yes | yes | partial | no | no | no | no | HANDSHAKE_OK |
-| snowflake | yes | yes | no | no | no | no | no | REACHABLE (not verified) |
-| dnstt | yes | yes | no | no | no | no | no | REACHABLE (not verified) |
-| vanilla | yes | yes | no | no | no | no | no | REACHABLE (not verified) |
-| meek_lite | yes | yes | no | no | no | no | no | REACHABLE (not verified) |
-| meek | yes | yes | no | no | no | no | no | REACHABLE (not verified) |
-| meek-azure | yes | yes | no | no | no | no | no | REACHABLE (not verified) |
-| conjure | yes | yes | no | no | no | no | no | REACHABLE (not verified) |
+| webtunnel | yes | yes | no | partial | partial | partial | no | VERIFIED |
+| obfs4 | yes | yes | partial | partial | partial | partial | no | VERIFIED |
+| snowflake | yes | yes | no | partial | partial | partial | no | VERIFIED |
+| dnstt | yes | yes | no | partial | partial | partial | no | VERIFIED |
+| vanilla | yes | yes | no | partial | partial | partial | no | VERIFIED |
+| meek_lite | yes | yes | no | partial | partial | partial | no | VERIFIED |
+| meek | yes | yes | no | partial | partial | partial | no | VERIFIED |
+| meek-azure | yes | yes | no | partial | partial | partial | no | VERIFIED |
+| conjure | yes | yes | no | partial | partial | partial | no | VERIFIED |
 | obfs3 | yes | partial | obsolete | no | no | no | no | REACHABLE (not verified) |
 | obfs2 | yes | partial | obsolete | no | no | no | no | REACHABLE (not verified) |
 | scramblesuit | yes | partial | obsolete | no | no | no | no | REACHABLE (not verified) |

@@ -34,8 +34,79 @@ enum Command {
     /// Convert/export bridge lines (plain, torrc, JSON, or a QR code).
     Export(ExportArgs),
     /// Show the transport capability matrix: what each stage (S0–S5) can
-    /// actually prove in this build (D25). Nothing here claims VERIFIED.
+    /// actually prove in this build (D25).
     Capabilities(CapabilitiesArgs),
+    /// Real verification (S3+S4): isolated tor per bridge, bootstrap to
+    /// 100%, then real data over a circuit. VERIFIED only after S4.
+    /// Exit 0 = at least one VERIFIED, 1 = none verified, 2 = error.
+    /// JSON on stdout, diagnostics on stderr.
+    Verify(VerifyArgs),
+    /// Check what this machine can run (tor / lyrebird presence).
+    /// Exit 0 = verification possible, 1 = tor missing, 2 = error.
+    Doctor(DoctorArgs),
+}
+
+#[derive(Args)]
+struct DoctorArgs {
+    /// Path to the tor binary.
+    #[arg(long)]
+    tor: Option<PathBuf>,
+    /// Path to the pluggable-transport client (lyrebird).
+    #[arg(long)]
+    pt: Option<PathBuf>,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = SourcesFormat::Lines)]
+    format: SourcesFormat,
+}
+
+#[derive(Args)]
+struct VerifyArgs {
+    /// Read bridge lines from a file (default: stdin).
+    #[arg(short, long)]
+    file: Option<PathBuf>,
+    /// Fetch bridge lines from a source transport instead of a file.
+    #[arg(long)]
+    source: Option<String>,
+    /// Source category (used with --source).
+    #[arg(long, value_enum, default_value_t = CategoryArg::Tested)]
+    category: CategoryArg,
+    /// Fetch the IPv6 list (used with --source).
+    #[arg(long)]
+    ipv6: bool,
+    /// Path to the tor binary (default: BridgeHop pt dir, then PATH).
+    #[arg(long)]
+    tor: Option<PathBuf>,
+    /// Path to the pluggable-transport client (lyrebird).
+    #[arg(long)]
+    pt: Option<PathBuf>,
+    /// S4 payload size in KiB (default 256).
+    #[arg(long, default_value_t = 256)]
+    payload_kb: u64,
+    /// Safety cap: at most this many candidates (default 12, spec §10).
+    #[arg(long, default_value_t = 12)]
+    max_candidates: usize,
+    /// Safety cap: concurrent real tests (default 2).
+    #[arg(long, default_value_t = 2)]
+    workers: usize,
+    /// Safety cap: stop after this many VERIFIED (default 3).
+    #[arg(long, default_value_t = 3)]
+    stop_after: usize,
+    /// Random start jitter per test, milliseconds.
+    #[arg(long, default_value_t = 250)]
+    jitter_ms: u64,
+    /// Consent to exceed the safety caps. Real tests are visible to your
+    /// network provider and download directory data through each bridge.
+    #[arg(long)]
+    full_scan: bool,
+    /// Local-only network label recorded with results (never uploaded).
+    #[arg(long, default_value = "")]
+    network_label: String,
+    /// Mark that a VPN/proxy is active: results are not representative.
+    #[arg(long)]
+    vpn: bool,
+    /// Output format (json = full records incl. flight timeline).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    format: OutputFormat,
 }
 
 #[derive(Args)]
@@ -195,6 +266,8 @@ async fn main() -> ExitCode {
         Command::History(args) => run_history(args),
         Command::Export(args) => run_export(args).await,
         Command::Capabilities(args) => run_capabilities(args),
+        Command::Verify(args) => run_verify(args).await,
+        Command::Doctor(args) => run_doctor(args),
     };
     match ok {
         Ok(true) => ExitCode::SUCCESS,
@@ -466,7 +539,7 @@ fn run_capabilities(args: CapabilitiesArgs) -> io::Result<bool> {
                 );
             }
             eprintln!(
-                "note: S1 REACHABLE is not verification; S2L-S5 need the isolated-Tor engine (not in this build)."
+                "note: S1 REACHABLE is not verification; S2L/S3/S4 run via `verify` with real tor (+lyrebird); S5 not implemented."
             );
         }
     }
@@ -572,6 +645,161 @@ fn ago(unix: u64) -> String {
     } else {
         format!("{}d ago", secs / 86_400)
     }
+}
+
+fn run_doctor(args: DoctorArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::engine::doctor;
+    use bridgehop_core::verify::VerifyOptions;
+    let opts = VerifyOptions {
+        tor_path: args.tor,
+        pt_path: args.pt,
+        ..Default::default()
+    };
+    let report = doctor(&opts);
+    match args.format {
+        SourcesFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        }
+        SourcesFormat::Lines => {
+            println!("bridgehop {}", report.bridgehop_version);
+            println!("tor: {}", report.tor_path.as_deref().unwrap_or("NOT FOUND"));
+            println!(
+                "lyrebird/pt: {}",
+                report.pt_path.as_deref().unwrap_or("NOT FOUND")
+            );
+            println!(
+                "can verify (S3/S4): {}",
+                if report.can_verify { "yes" } else { "no" }
+            );
+            for note in &report.notes {
+                eprintln!("note: {note}");
+            }
+        }
+    }
+    Ok(report.can_verify)
+}
+
+async fn run_verify(args: VerifyArgs) -> io::Result<bool> {
+    use bridgehop_core::verify::engine::verify_bridge;
+    use bridgehop_core::verify::VerifyOptions;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let input = if let Some(path) = &args.file {
+        std::fs::read_to_string(path)?
+    } else if let Some(transport) = &args.source {
+        match load_source(transport, args.category.into(), args.ipv6).await {
+            Ok(lines) => lines.join("\n"),
+            Err(err) => {
+                eprintln!("source error: {err}");
+                return Ok(false);
+            }
+        }
+    } else {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        buf
+    };
+    let bridges = parse_bridge_lines(input.lines());
+    if bridges.is_empty() {
+        eprintln!("no bridge lines found in input");
+        return Ok(false);
+    }
+    let total = bridges.len();
+    let cap = if args.full_scan {
+        usize::MAX
+    } else {
+        args.max_candidates.max(1)
+    };
+    if total > cap {
+        eprintln!(
+            "safety cap: verifying at most {cap} of {total} bridges, {} at a time, \
+             stopping after {} VERIFIED. Each real test bootstraps an isolated tor \
+             through the bridge and is visible to your network provider; pass \
+             --full-scan only if you accept that.",
+            args.workers, args.stop_after
+        );
+    }
+    let candidates: Vec<_> = bridges.into_iter().take(cap).collect();
+    let opts = VerifyOptions {
+        tor_path: args.tor.clone(),
+        pt_path: args.pt.clone(),
+        payload_bytes: args.payload_kb.saturating_mul(1024),
+        network_label: args.network_label.clone(),
+        vpn_detected: args.vpn,
+        run_id: format!("verify-{}", unix_now()),
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(args.workers.clamp(1, 8)));
+    let verified = Arc::new(AtomicUsize::new(0));
+    let mut join = tokio::task::JoinSet::new();
+    for (i, bridge) in candidates.into_iter().enumerate() {
+        let opts = opts.clone();
+        let cancel = cancel.clone();
+        let semaphore = semaphore.clone();
+        let verified = verified.clone();
+        let jitter = args.jitter_ms;
+        let stop_after = args.stop_after;
+        join.spawn(async move {
+            let _permit = semaphore.acquire().await.expect("semaphore open");
+            if jitter > 0 && i > 0 {
+                // Deterministic-ish jitter without a rand dependency.
+                let wait = (i as u64 * 2654435761 % jitter.max(1)) + jitter / 2;
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            if stop_after > 0 && verified.load(Ordering::Relaxed) >= stop_after {
+                eprintln!("safety cap: stopping, {stop_after} VERIFIED reached");
+                return None;
+            }
+            eprintln!(
+                "verifying {} bridge {} (isolated tor, cold)...",
+                bridge.transport.token(),
+                &bridge.id[..bridge.id.len().min(8)]
+            );
+            let record = verify_bridge(&bridge, &opts, &cancel).await;
+            if record.verdict.is_verified() {
+                verified.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(record)
+        });
+    }
+    let mut records = Vec::new();
+    while let Some(done) = join.join_next().await {
+        if let Ok(Some(record)) = done {
+            records.push(record);
+        }
+    }
+    let verified_count = records.iter().filter(|r| r.verdict.is_verified()).count();
+    match args.format {
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&records).unwrap_or_default()
+            );
+        }
+        _ => {
+            for r in &records {
+                println!(
+                    "{:<12} {:<14} stage={} bootstrap={}% bytes={} failure={}",
+                    r.transport,
+                    r.verdict.label(),
+                    r.highest_stage.as_deref().unwrap_or("-"),
+                    r.bootstrap_percent,
+                    r.bytes,
+                    r.failure.as_deref().unwrap_or("-"),
+                );
+            }
+        }
+    }
+    eprintln!(
+        "{total} candidate(s), {} tested, {verified_count} VERIFIED (S4 data over circuit)",
+        records.len()
+    );
+    Ok(verified_count > 0)
 }
 
 fn print_table_header() {

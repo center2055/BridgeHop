@@ -33,7 +33,7 @@ NOT-PRESENT (code/feature absent in this tree), BLOCKED, HARDWARE-PENDING.
 | D23 | FIXED | `scan/tcp.rs resolve_all` (all answers, IPv4/IPv6 interleaved, deduped) + `connect_staggered` 250 ms happy-eyeballs, winner recorded in detail | `interleave_alternates_families_and_dedupes`, `staggered_connect_uses_second_address_and_records_winner` |
 | D24 | FIXED | one absolute per-probe deadline; DNS capped at half remaining (max 5 s), TCP/TLS/remaining fronts share the rest | `absolute_deadline_bounds_the_whole_probe` |
 | D25 | FIXED | `capability.rs` registry transport x S0-S5; CLI `capabilities` table/json/markdown; docs/TRANSPORT-SUPPORT.md generated; UI reachable!=verified note 8 locales | 4 capability tests incl. nothing claims VERIFIED; CLI output in commit 5f7c64d |
-| E1 | NOT-PRESENT | no ClientTransportPlugin/control-port code in this tree to lock; T5 exact-duplicate dedupe added | `duplicate_lines_are_deduped` |
+| E1 | FIXED (P3) | ClientTransportPlugin space-free path (T4), control events parsed by key (T6), GETINFO socks listener (T7) in `verify/` | `torrc_rejects_injection_and_never_quotes_pt_path`, `pt_path_with_spaces_and_persian_is_copied_space_free`, `bootstrap_parsed_by_key_not_position`, `orconn_and_listeners_and_circuit_parsed`; real tor 0.4.9.18 run (docs/VERIFICATION.md) |
 | E2 | FIXED | deny.toml + cargo update + rusqlite 0.41 (CVE-2026-119375); 5 transitive Tauri GTK/zbus advisories ignored with reason+expiry | `cargo deny check` exit 0 locally 2026-12-30: advisories/bans/licenses/sources ok |
 | E3 | PARTIAL/UNVERIFIED | Android CI job rewritten (signed only, signer verify, artifacts); not run: workflows owner-apply + no SDK/JDK locally | release.yml YAML + local patch-script bash -n; APK NOT RUN |
 
@@ -42,12 +42,12 @@ NOT-PRESENT (code/feature absent in this tree), BLOCKED, HARDWARE-PENDING.
 | ID | Status | Note |
 |---|---|---|
 | T1 | PARTIAL/FIXED | placeholder ranges by parsed IP (doc/benchmark/reserved/link-local), dummy endpoint never dialed, front routing kept. Private-target blocking after resolution still open |
-| T2 | CONFIRMED-OPEN | no Snowflake/meek handshake engine yet; S1 never labelled verified |
+| T2 | FIXED | SOCKS success never counts: S2 needs ORCONN CONNECTED through PT, VERIFIED needs S4 data | `trap_snowflake_socks_success_broker_dead` (SIMULATED) |
 | T3 | PARTIAL/FIXED (S1) | cheap-probe failure tries remaining fronts and is labelled "cheap probe only, real client may still work"; never eliminates a candidate at S1. S2 engine still P3 |
-| T4/T6/T7 | NOT-PRESENT | no torrc/control-port code yet (P3) |
+| T4/T6/T7 | FIXED | never quote PT path (copy space-free, Persian-path tested); bootstrap/ORCONN parsed by key; SOCKS port from GETINFO net/listeners/socks, loopback only | tests above; live tor run |
 | T5 | PARTIAL | exact duplicates deduped; same addr:port distinct lines kept distinct; torrc export collapse handling needs connect mode |
-| T8 | CONFIRMED-OPEN | no S4 data client yet |
-| T9/T10 | NOT-PRESENT | no isolated tor yet |
+| T8 | FIXED | socks5h hostname-in-SOCKS in `verify/data.rs`, no local DNS, system proxies ignored, unique creds per attempt | fake-SOCKS tests assert ATYP=domain |
+| T9/T10 | PARTIAL | cold isolated DataDirectory per test (warm re-check not implemented); web TLS verification on in S4, tor link identity via fingerprint (S2L) | engine code + live run; warm mode open |
 | T11 | FIXED | default caps: 12 candidates, 2 concurrent, 250 ms jitter, stop after 3 successes; skipped = Cancelled evidence-free. Full scan only via CLI `--full-scan` / UI consent checkbox with ISP-visibility warning (8 locales) | `safety_cap_skips_beyond_twelve_without_consent`, `safety_cap_stops_after_enough_successes` |
 | T12 | PARTIAL | tested lists only order/fetch; nothing marks them verified; empty source errors |
 | T13 | FIXED | escaping, UTF-8-safe split, no-auth rejection, cert required (tests above) |
@@ -60,15 +60,16 @@ NOT-PRESENT (code/feature absent in this tree), BLOCKED, HARDWARE-PENDING.
 | S0 parse | FIXED (strict, typed invalid/unsupported) |
 | S1 reachability | PARTIAL (TCP + front TLS with D5 targets, D23 staggered DNS, D24 deadline, T11 caps, T14 redaction; still not verification) |
 | S2 handshake | PARTIAL (obfs4 deep only, real binary NOT RUN here) |
-| S2L/S3/S4/S5 | NOT-PRESENT — no isolated Tor engine; nothing may claim VERIFIED |
-| A1–A12 | NOT-PRESENT except Wilson ranking part of §9.1 (Thompson/quarantine open) |
+| S2L/S3/S4 | IMPLEMENTED (partial, runtime binaries) | `verify/engine.rs` isolated tor + SAFECOOKIE + TAKEOWNERSHIP; S4 data stage; CLI `verify`/`doctor`. S5 NOT-PRESENT | 103 core tests; REAL-PT run vs tor 0.4.9.18+lyrebird: obfs4 stall(2,conn_done_pt), snowflake stall(10,conn_done) in proxy-egress env; live S4 UNVERIFIED (docs/VERIFICATION.md) |
+| A1–A12 | PARTIAL | A2 trap suite + A3 flight record (redacted timeline in VerifyRecord) + A12 doctor done; ranking decay/Thompson/quarantine pure functions done; A1 link probe = S2L fingerprint check (no Arti); A4-A11 open | simulator/ranking tests |
 | K1-K6,K9,K10 | PARTIAL (owner-apply) | K1 version tag/input+versionCode, K2 least-priv+SHA pins+WebView2 checksum gate, K3 RUNNER_TEMP 600+always delete, K4 fail naming secret/no debug APK, K5 signer vs var, K6 SHA256SUMS/SBOM/attestation/drafts, K9 sole Tauri Android org.bridgehop.app, K10 docs/ANDROID-DISTRIBUTION.md. K7/K8 tor packaging NOT-PRESENT | YAML/grep evidence; CI execution UNVERIFIED |
 | V1-V6 / S11 | FIXED (simulated) / HARDWARE-PENDING | scripts/termux/bridgehop-termux.sh from scratch, V1 both-agree V2 hard refusal V3 run binding V4 asset binding V5 fake gh real jq V6 one-signer+authenticated backup; docs/TERMUX.md | bash test suite 103 passed 0 failed locally; shellcheck NOT RUN (absent, CI job added); phone NOT RUN |
 | G1 | PARTIAL: fmt + core/cli clippy/test green; workspace incl. app BLOCKED locally (gdk) |
 | G2 | FIXED locally: cargo deny check exit 0 (exceptions justified in deny.toml) |
 | G3 | FIXED locally: UI check/build 0/0 + locale parity |
-| G4 | NOT RUN (no simulator/lab/trap suite yet, P3) |
+| G4 | PARTIAL | censor simulator + trap suite + fake PT/control PASS (SIMULATED); hermetic real lyrebird+bridge lab NOT RUN | `verify::simulator` tests |
 | G5 | PARTIAL: Termux suite 103/103 local; shellcheck NOT RUN locally (CI job owner-apply) |
 | G6 | UNVERIFIED: desktop/APK CI not run with new workflows (owner-apply) |
-| G7-G8 | NOT RUN / HARDWARE-PENDING (live S4, phone) |
+| G7 | UNVERIFIED | live S4 attempted with real tor/lyrebird; environment egress is HTTP-proxy-only, bridges cannot complete (evidence docs/VERIFICATION.md) | flight records summarized there |
 | G9 | This file; every row has evidence or a stated blocker |
+| G8 | HARDWARE-PENDING | phone/Termux/Iran run not done; exact steps in docs/TERMUX.md |

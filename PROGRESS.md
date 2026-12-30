@@ -93,3 +93,32 @@ simulator + trap suite.
 Parent pushes non-workflow P2 commits to PR #1 and watches Windows CI.
 Owner applies workflow files. Then P3 isolated-Tor S3/S4 engine +
 simulator + trap suite.
+
+### Done in milestone 4 (P3 isolated-Tor engine)
+
+- `verify/` in core: S0–S5 evidence model (VERIFIED only after S4),
+  typed failure codes, torrc injection rejection, space-free PT path
+  copy (T4, Persian path tested), SAFECOOKIE control client (events
+  parsed by key T6, GETINFO socks T7, PT_LOG/PT_STATUS with 552
+  fallback), TAKEOWNERSHIP + owner-only temp dir RAII, S4 socks5h data
+  stage (unique creds, IsTor check, payload+fallback, stall offset),
+  ranking decay/Thompson/quarantine pure functions.
+- CLI `verify` (safety caps 12/2/jitter/stop-after-3-VERIFIED, JSON
+  stdout, exit 0/1/2) and `doctor`.
+- Censor simulator + trap suite + fake control/PT tests (SIMULATED,
+  loopback, exact codes incl. 16 KiB cut = data_stall(16384)).
+- REAL-PT run: Tor Expert Bundle 16.0.4 (tor 0.4.9.18 + lyrebird,
+  sha256 verified). Found+fixed SAFECOOKIE HMAC construction bug.
+  obfs4 -> bootstrap_stall(2,conn_done_pt); snowflake -> stall(10,
+  conn_done). Environment egress is HTTP-proxy-only, so live S4 is
+  UNVERIFIED here (G7), phone/Iran HARDWARE-PENDING (G8).
+  Evidence: docs/VERIFICATION.md.
+- Gates: fmt 0, clippy core+cli -D warnings 0, tests 103 passed /
+  1 pre-existing live ignored, cargo deny 0, UI check/build 0/0,
+  locales 8x147, Termux suite 103/103.
+
+### Next step
+
+Parent pushes P3 commits to PR #1, watches CI. Owner applies workflow
+files. Then P4 (sources/ranking integration, UI verify screen, S5)
+and a live S4 run on a direct-egress network / owner's phone.

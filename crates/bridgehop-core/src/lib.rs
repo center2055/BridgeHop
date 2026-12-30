@@ -15,6 +15,7 @@ pub mod redact;
 pub mod scan;
 pub mod sources;
 pub mod store;
+pub mod verify;
 
 pub use error::{Error, Result};
 pub use model::{

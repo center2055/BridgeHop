@@ -3,8 +3,9 @@
 //! The registry states, per transport and verification stage (SPEC §7.1),
 //! what this build actually implements. It is deliberately honest: a stage
 //! is only `Implemented` when code exists and is exercised by tests; the
-//! isolated-Tor stages S2L–S5 are `NotImplemented` until the P3 engine
-//! lands, so nothing built on this registry can claim a bridge is VERIFIED.
+//! isolated-Tor stages S2L/S3/S4 are `Partial` (P3 engine in core, needs
+//! real tor/lyrebird binaries at runtime) and S5 is `NotImplemented`.
+//! A bridge is VERIFIED only by an actual S4 pass, never by this registry.
 
 use serde::Serialize;
 
@@ -124,7 +125,7 @@ impl TransportCapability {
     }
 }
 
-const fn row(
+fn row(
     transport: &'static str,
     s1_probe: &'static str,
     s1: Support,
@@ -141,10 +142,35 @@ const fn row(
             (Parse, Implemented),
             (Reachability, s1),
             (Handshake, s2),
-            // S2L–S5 need the isolated-Tor engine (P3); never claim them here.
-            (Link, NotImplemented),
-            (Bootstrap, NotImplemented),
-            (Data, NotImplemented),
+            // P3 isolated-Tor engine: S2L/S3/S4 implemented in core but
+            // Partial — they need real tor (+ lyrebird for PT transports)
+            // binaries at runtime, and live-network proof is recorded
+            // separately. S5 (repeat after >=10 min, later session) is
+            // not implemented yet.
+            (
+                Link,
+                if matches!(transport, "obfs2" | "obfs3" | "scramblesuit" | "unknown") {
+                    NotImplemented
+                } else {
+                    Partial
+                },
+            ),
+            (
+                Bootstrap,
+                if matches!(transport, "obfs2" | "obfs3" | "scramblesuit" | "unknown") {
+                    NotImplemented
+                } else {
+                    Partial
+                },
+            ),
+            (
+                Data,
+                if matches!(transport, "obfs2" | "obfs3" | "scramblesuit" | "unknown") {
+                    NotImplemented
+                } else {
+                    Partial
+                },
+            ),
             (Stable, NotImplemented),
         ],
         proof,
@@ -333,18 +359,22 @@ mod tests {
     }
 
     #[test]
-    fn nothing_claims_verified_without_isolated_tor_engine() {
+    fn isolated_tor_stages_partial_and_s5_not_claimed() {
+        // P3: S2L/S3/S4 engine exists but needs real tor/lyrebird binaries,
+        // so supported transports are Partial (never full Implemented
+        // without live proof); S5 and obsolete/unknown stay NotImplemented.
         for r in registry() {
-            for stage in [Stage::Link, Stage::Bootstrap, Stage::Data, Stage::Stable] {
-                assert_eq!(
-                    r.support(stage),
-                    Support::NotImplemented,
-                    "{} must not claim {} yet",
-                    r.transport,
-                    stage.code()
-                );
+            assert_eq!(r.support(Stage::Stable), Support::NotImplemented);
+            if matches!(r.transport, "obfs2" | "obfs3" | "scramblesuit" | "unknown") {
+                for stage in [Stage::Link, Stage::Bootstrap, Stage::Data] {
+                    assert_eq!(r.support(stage), Support::NotImplemented);
+                }
+                assert_ne!(r.highest_stage().verdict_label(), "VERIFIED");
+            } else {
+                for stage in [Stage::Link, Stage::Bootstrap, Stage::Data] {
+                    assert_eq!(r.support(stage), Support::Partial, "{}", r.transport);
+                }
             }
-            assert_ne!(r.highest_stage().verdict_label(), "VERIFIED");
         }
     }
 
